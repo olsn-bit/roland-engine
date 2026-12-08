@@ -22,3 +22,6 @@ struct ggml_cuda_ssm_conv_state {
 };
 
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
+
+void ggml_cuda_op_ssm_conv_silu_l2(ggml_backend_cuda_context & ctx, ggml_tensor * conv_dst, ggml_tensor * silu_dst,
+                                   ggml_tensor * q_dst, ggml_tensor * k_dst, int64_t n_k_heads, float eps, float scale);
