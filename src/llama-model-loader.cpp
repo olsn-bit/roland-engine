@@ -1483,6 +1483,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // E-Means GPU-LRU dynamic expert cache: stream 3D MoE tensors directly into GPU-mapped pinned host RAM
         // (zero full-model VRAM allocation at startup — only cache_slots ever live in VRAM!)
         {
+            const bool std_moe_lru_opt_in = []() {
+                const char * e = getenv("EMEANS_STD_MOE_LRU");
+                return e && e[0] == '1';
+            }();
             static std::once_flag emeans_auto_once;
             static double emeans_cache_ratio = 0.0;
             std::call_once(emeans_auto_once, [&]() {
@@ -1503,9 +1507,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         }
                     }
                     // Sum exact model & 3D MoE sizes directly from GGUF tensor table (weights_map)
-                    auto is_moe_cacheable = [](const ggml_tensor * wt) -> bool {
+                    auto is_moe_cacheable = [std_moe_lru_opt_in](const ggml_tensor * wt) -> bool {
                         if (!wt || wt->ne[2] < 16) return false;
                         if (ggml_is_emeans_type(wt->type)) return true;
+                        if (!std_moe_lru_opt_in) return false;
                         return ggml_is_quantized(wt->type) || wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16;
                     };
                     const bool dense_q8 = emeans_dense_q8_enabled();
@@ -1574,7 +1579,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 t_meta->ne[2] >= 16 &&
                 (ggml_is_emeans_type(t_meta->type)
                     ? true
-                    : (ggml_is_quantized(t_meta->type) || t_meta->type == GGML_TYPE_F16 || t_meta->type == GGML_TYPE_BF16));
+                    : (std_moe_lru_opt_in && (ggml_is_quantized(t_meta->type) || t_meta->type == GGML_TYPE_F16 || t_meta->type == GGML_TYPE_BF16)));
             if (emeans_cache_ratio > 0.0 &&
                 is_t_moe_cacheable &&
                 !ggml_backend_buft_is_host(buft) &&
