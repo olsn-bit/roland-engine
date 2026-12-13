@@ -1377,6 +1377,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
             if (smithy_halve >= 0) {
                 return smithy_halve != 0;
             }
+            // Empirically verified on 40-CU RX 6700 XT (gfx1031): 2 warps on B=1 beats 80-CU 4-warp promotion (+2.7% tg128).
+            if (ggml_cuda_info().devices[device].nsm <= 48) {
+                return false;
+            }
         }
 
         const int blocks_per_iter = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;

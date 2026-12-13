@@ -540,6 +540,237 @@ gated_delta_net_f4_128_norm_cuda(
     }
 }
 
+// Clean-room MIT WY-form chunked GDN prefill kernel (C=16, S_v=128, Wave32 RDNA2, FP32 exact, 0 VGPR spills).
+// Grid: (H, n_seqs, 128/16 = 8), Block: (32, 4, 1) = 128 threads. Each CTA owns 16 state columns (16 VGPRs/thread).
+static __global__ __launch_bounds__(128, 2) void gated_delta_net_wy16_128_cuda(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float *       __restrict__ dst,
+        float *       __restrict__ state,
+        int64_t                    H,
+        int64_t                    n_tokens,
+        int64_t                    sq1,
+        int64_t                    sq2,
+        int64_t                    sq3,
+        int64_t                    sv1,
+        int64_t                    sv2,
+        int64_t                    sv3,
+        int64_t                    sb1,
+        int64_t                    sb2,
+        int64_t                    sb3,
+        const uint3                neqk1_magic,
+        const uint3                rq3_magic,
+        float                      scale) {
+    constexpr int C = 16;
+    constexpr int D = 128;
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      col_base = (int) blockIdx.z * C;
+
+    const int lane        = threadIdx.x;                  // 0..31
+    const int warp        = threadIdx.y;                  // 0..3
+    const int tid         = warp * 32 + lane;             // 0..127
+    const int col_in_warp = lane >> 3;                    // 0..3
+    const int lane_in_col = lane & 7;                     // 0..7
+    const int col_local   = warp * 4 + col_in_warp;       // 0..15
+    const int col         = col_base + col_local;         // 0..127
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_offset = (sequence * H + h_idx) * (D * D);
+    const float * s_in  = curr_state + state_offset + col * D;
+    float *       s_out = state      + state_offset + col * D;
+    float *       o_out = dst        + (sequence * n_tokens * H + h_idx) * D;
+
+    float s_shard[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s_shard[r] = s_in[r * 8 + lane_in_col];
+    }
+
+    __shared__ float K_sh[C][D];
+    __shared__ float Q_sh[C][D];
+    __shared__ float W_sh[C][D];
+    __shared__ float M_sh[C][C];
+    __shared__ float QK_sh[C][C];
+    __shared__ float V_sh[C][C];
+    __shared__ float D_sh[C][C];
+    __shared__ float QS_sh[C][C];
+    __shared__ float G_sh[C];
+    __shared__ float B_sh[C];
+    __shared__ float ExpG_sh[C];
+    __shared__ float BExpG_sh[C];
+
+    const float * q_base = q    + iq3 * sq3 + iq1 * sq1;
+    const float * k_base = k    + iq3 * sq3 + iq1 * sq1;
+    const float * v_base = v    + sequence * sv3 + h_idx * sv1;
+    const float * g_base = g    + sequence * sb3 + h_idx * sb1;
+    const float * b_base = beta + sequence * sb3 + h_idx * sb1;
+
+    for (int64_t c0 = 0; c0 < n_tokens; c0 += C) {
+        const int clen = (n_tokens - c0 < C) ? (int)(n_tokens - c0) : C;
+
+        // 1. Load K, Q, V_block, G, beta for this chunk
+        for (int t = 0; t < clen; ++t) {
+            const int64_t tt = c0 + t;
+            K_sh[t][tid] = k_base[tt * sq2 + tid];
+            Q_sh[t][tid] = q_base[tt * sq2 + tid];
+            if (lane_in_col == 0) {
+                V_sh[t][col_local] = v_base[tt * sv2 + col];
+            }
+        }
+        if (tid < clen) {
+            G_sh[tid] = g_base[(c0 + tid) * sb2];
+            B_sh[tid] = b_base[(c0 + tid) * sb2];
+        }
+        __syncthreads();
+
+        // Prefix sum G_sh[0..clen-1] and precompute exp(G_sh) & beta*exp(G_sh)
+        if (tid == 0) {
+            float acc = 0.0f;
+            for (int t = 0; t < clen; ++t) {
+                acc += G_sh[t];
+                G_sh[t] = acc;
+            }
+        }
+        __syncthreads();
+        if (tid < clen) {
+            const float eg = expf(G_sh[tid]);
+            ExpG_sh[tid]  = eg;
+            BExpG_sh[tid] = B_sh[tid] * eg;
+        }
+        __syncthreads();
+
+        // 2. Compute strictly lower-triangular L in M_sh and causal QK_sh (2 pairs per thread)
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int p = tid + pass * 128;
+            const int t = p >> 4;
+            const int j = p & 15;
+            if (t < clen && j < clen) {
+                const float g_diff = (j <= t) ? expf(G_sh[t] - G_sh[j]) : 0.0f;
+                if (j < t) {
+                    float kk = 0.0f;
+                    float qk = 0.0f;
+#pragma unroll 4
+                    for (int d = 0; d < D; ++d) {
+                        const float kj = K_sh[j][d];
+                        kk = fmaf(K_sh[t][d], kj, kk);
+                        qk = fmaf(Q_sh[t][d], kj, qk);
+                    }
+                    M_sh[t][j]  = B_sh[t] * g_diff * kk;
+                    QK_sh[t][j] = g_diff * qk;
+                } else if (j == t) {
+                    float qk = 0.0f;
+#pragma unroll 4
+                    for (int d = 0; d < D; ++d) {
+                        qk = fmaf(Q_sh[t][d], K_sh[t][d], qk);
+                    }
+                    M_sh[t][j]  = 1.0f;
+                    QK_sh[t][j] = qk;
+                } else {
+                    M_sh[t][j]  = 0.0f;
+                    QK_sh[t][j] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // 3. Invert unit lower-triangular (I + L) in-place in M_sh
+        for (int row = 1; row < clen; ++row) {
+            float acc = 0.0f;
+            if (tid < row) {
+                for (int m = tid; m < row; ++m) {
+                    acc -= M_sh[row][m] * M_sh[m][tid];
+                }
+            }
+            __syncthreads();
+            if (tid < row) {
+                M_sh[row][tid] = acc;
+            }
+            __syncthreads();
+        }
+
+        // 4. Compute W_sh[t][tid] = sum_{j<=t} M_sh[t][j] * (BExpG_sh[j] * K_sh[j][tid])
+        for (int t = 0; t < clen; ++t) {
+            float w_val = 0.0f;
+            for (int j = 0; j <= t; ++j) {
+                w_val = fmaf(M_sh[t][j] * BExpG_sh[j], K_sh[j][tid], w_val);
+            }
+            W_sh[t][tid] = w_val;
+        }
+        __syncthreads();
+
+        // 5. Compute WS = W @ S and QS = Q @ S using resident s_shard[0..15]
+        for (int t = 0; t < clen; ++t) {
+            float ws_part = 0.0f;
+            float qs_part = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const int idx = r * 8 + lane_in_col;
+                const float s_val = s_shard[r];
+                ws_part = fmaf(s_val, W_sh[t][idx], ws_part);
+                qs_part = fmaf(s_val, Q_sh[t][idx], qs_part);
+            }
+            const float ws = warp_reduce_sum<8, true>(ws_part);
+            const float qs = warp_reduce_sum<8, true>(qs_part);
+            if (lane_in_col == 0) {
+                float u_val = 0.0f;
+                for (int j = 0; j <= t; ++j) {
+                    u_val = fmaf(M_sh[t][j] * B_sh[j], V_sh[j][col_local], u_val);
+                }
+                D_sh[t][col_local]  = u_val - ws;
+                QS_sh[t][col_local] = qs;
+            }
+        }
+        __syncthreads();
+
+        // 6. Write outputs O[t][col] = scale * (ExpG_sh[t] * QS[t][col] + sum_{j<=t} QK[t][j] * Delta[j][col])
+        if (lane_in_col == 0) {
+            for (int t = 0; t < clen; ++t) {
+                float acc = ExpG_sh[t] * QS_sh[t][col_local];
+                for (int j = 0; j <= t; ++j) {
+                    acc = fmaf(QK_sh[t][j], D_sh[j][col_local], acc);
+                }
+                o_out[(c0 + t) * H * D + col] = acc * scale;
+            }
+        }
+        __syncthreads();
+
+        // 7. Scale Delta by exp(G_end - G_j) and update S_block in pure FMA outer product
+        const float g_end   = G_sh[clen - 1];
+        const float g_decay = expf(g_end);
+        if (lane_in_col == 0) {
+            for (int j = 0; j < clen; ++j) {
+                D_sh[j][col_local] *= expf(g_end - G_sh[j]);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float acc = g_decay * s_shard[r];
+            const int row_i = r * 8 + lane_in_col;
+            for (int j = 0; j < clen; ++j) {
+                acc = fmaf(K_sh[j][row_i], D_sh[j][col_local], acc);
+            }
+            s_shard[r] = acc;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s_out[r * 8 + lane_in_col] = s_shard[r];
+    }
+}
+
 template <bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -569,6 +800,22 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     if constexpr (!KDA && !keep_rs_t && !replay) {
+        if (!prologue && S_v == 128 && warp_size == 32 && n_tokens >= 16) {
+            static const bool wy_gdn_enabled = []() {
+                const char * env = std::getenv("EMEANS_WY_GDN");
+                return !(env && env[0] == '0');
+            }();
+            if (wy_gdn_enabled) {
+                dim3 wy_grid(H, n_seqs, 128 / 16);
+                dim3 wy_block(32, 4, 1);
+                const ggml_cuda_kernel_launch_params wy_params = ggml_cuda_kernel_launch_params(wy_grid, wy_block, 0, stream);
+                ggml_cuda_kernel_launch(gated_delta_net_wy16_128_cuda, wy_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                return;
+            }
+        }
         if (S_v == 128 && warp_size == 32 && n_tokens <= 4 &&
             (((uintptr_t)q_d | (uintptr_t)k_d | (uintptr_t)s_d | (uintptr_t)state_d) & 15ULL) == 0 &&
             (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0) {

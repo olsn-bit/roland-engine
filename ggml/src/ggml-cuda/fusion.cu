@@ -439,7 +439,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
-        const ggml_cgraph * cgraph, int node_idx, int device, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
+        const ggml_cgraph * cgraph, int node_idx, int device, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy, bool allow_norm_fuse = true) {
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
@@ -548,7 +548,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * src_pend  = gdn->src[6];
     const bool kda = (src_g->ne[0] == S_v);
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    if (!kda && K == 1 && src_pend == nullptr && S_v == 128 && warp_size == 32 && n_tokens == 1 &&
+    if (allow_norm_fuse && !kda && K == 1 && src_pend == nullptr && S_v == 128 && warp_size == 32 && n_tokens == 1 &&
         (((uintptr_t) src_q->data | (uintptr_t) src_k->data | (uintptr_t) src_state->data | (uintptr_t) fused_state_cpy.data) & 15ULL) == 0 &&
         ((src_q->nb[1] / sizeof(float)) & 3) == 0 && ((src_q->nb[2] / sizeof(float)) & 3) == 0 && ((src_q->nb[3] / sizeof(float)) & 3) == 0) {
         int real_idx[4] = { -1, -1, -1, -1 };
@@ -2643,7 +2643,7 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
 
     // only together with the stores, and only where the kernel with the prologue runs
     ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cuda_ctx->device, cache);
+    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cuda_ctx->device, cache, /*allow_norm_fuse=*/false);
     if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
         return 0;
     }
@@ -2840,7 +2840,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_RMS_NORM) {
+    // Upstream gdn_prologue corrupts Wave32 gfx1031 outputs and blocks our faster
+    // gated_delta_net_f4_128_norm_cuda (decode) + WY-GDN C=16 (prefill); gate off on RDNA2.
+    if (node->op == GGML_OP_RMS_NORM && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
             return n;
         }
