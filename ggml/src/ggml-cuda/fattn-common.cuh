@@ -775,6 +775,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
     }
 };
 
+static __device__ __align__(16) uint4 ggml_cuda_fattn_zero_u4 = {0u, 0u, 0u, 0u};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
     static __device__ __forceinline__ void load(
@@ -813,24 +815,20 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
-                const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    const half2 * src;
+                    const half2 * const zero_h2 = reinterpret_cast<const half2 *>(&ggml_cuda_fattn_zero_u4);
+                    const half2 * src = zero_h2;
                     if constexpr (use_sparse) {
                         const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
-                    } else if (!oob_check || i < i_sup) {
-                        if constexpr (KV_indirection) {
-                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
-                            src = KV + i_KV*stride_KV + k*cpy_ne;
-                        } else {
-                            src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
-                        }
+                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero_h2;
+                    } else if constexpr (KV_indirection) {
+                        const int64_t i_KV = indices ? (i < i_sup ? max(indices[k_VKQ_0 + i], 0) : 0) : k_VKQ_0 + i;
+                        src = (!oob_check || i < i_sup) ? KV + i_KV*stride_KV + k*cpy_ne : zero_h2;
                     } else {
-                        src = zero;
+                        src = (!oob_check || i < i_sup) ? KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne : zero_h2;
                     }
 
                     half2 * dst;
@@ -888,28 +886,24 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
-                const __align__(16) half2 zero[h2_per_chunk] = {{0.0f, 0.0f}};
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    const half2 * src;
+                    const half2 * const zero_h2 = reinterpret_cast<const half2 *>(&ggml_cuda_fattn_zero_u4);
+                    const half2 * src = zero_h2;
                     if constexpr (use_sparse) {
                         const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
-                    } else if (!oob_check || i < i_sup) {
-                        if constexpr (KV_indirection) {
-                            if (indices) {
-                                const int64_t i_KV = max(indices[k_VKQ_0 + i], 0);
-                                src = KV_0 + i_KV*stride_KV + k*h2_per_chunk;
-                            } else {
-                                src = KV_0 + i*stride_KV + k*h2_per_chunk;
-                            }
+                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero_h2;
+                    } else if constexpr (KV_indirection) {
+                        if (indices) {
+                            const int64_t i_KV = i < i_sup ? max(indices[k_VKQ_0 + i], 0) : 0;
+                            src = (!oob_check || i < i_sup) ? KV_0 + i_KV*stride_KV + k*h2_per_chunk : zero_h2;
                         } else {
-                            src = KV_0 + i*stride_KV + k*h2_per_chunk;
+                            src = (!oob_check || i < i_sup) ? KV_0 + i*stride_KV + k*h2_per_chunk : zero_h2;
                         }
                     } else {
-                        src = zero;
+                        src = (!oob_check || i < i_sup) ? KV_0 + i*stride_KV + k*h2_per_chunk : zero_h2;
                     }
 
                     __align__(16) half2 tmp_h2[h2_per_chunk];

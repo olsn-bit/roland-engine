@@ -6,13 +6,14 @@
 
 | Project / Component | License | Upstream URL / Reference | Status in Repo |
 |---|---|---|---|
-| `ggml-org/llama.cpp` | MIT | https://github.com/ggml-org/llama.cpp | Base engine (`230c2d5d6`, Phase 1 rebase target `b7eeced21`) |
+| `ggml-org/llama.cpp` | MIT | https://github.com/ggml-org/llama.cpp | Rebased to `b7eeced21` (`#34505`, Phase 1 Step 1.1) |
 | `llama.cpp` PR `#30966` (`--moe-cache-mib`) | MIT | `ggml-org/llama.cpp#30966` | Merged upstream |
 | `llama.cpp` PR `#31669` (`rs_replay`) | MIT | `ggml-org/llama.cpp#31669` | Merged upstream |
 | `llama.cpp` PR `#27342` (`draft-dflash`) | MIT | `ggml-org/llama.cpp#27342` | Merged upstream |
 | `llama.cpp` PR `#33626` (Qwen4 support) | MIT | `ggml-org/llama.cpp#33626` | Merged upstream |
-| `navi21-optimizations` (selected RDNA2 patches `0001-0008, 0012, 0014`) | MIT | Planned Phase 1 port (scaled for `gfx1031` 40 CUs) | Not yet ported (Phase 1) |
-| `hybrid-suffix-speculative-decoding` (Dual-SA C++ suffix matcher) | MIT | Planned Phase 1 port | Not yet ported (Phase 1) |
+| `s1mply-parad0x1cal/llama-cpp-navi21-optimizations` | MIT | https://github.com/s1mply-parad0x1cal/llama-cpp-navi21-optimizations | Ported patches `0001, 0003, 0004, 0006, 0007, 0008, 0009, 0014` (Phase 1 Step 1.2) |
+| `GianniDPC/llamacpp-rocm-smithy` | MIT | https://github.com/GianniDPC/llamacpp-rocm-smithy | Reference for `SMITHY_CONFIG` runtime override (Phase 1 Step 1.2) |
+| `Matthew-Matta/hybrid-suffix-speculative-decoding` | MIT | https://github.com/Matthew-Matta/hybrid-suffix-speculative-decoding | Planned Phase 1 Step 1.4 port |
 | `freriadoc/Avalon` | MIT | https://github.com/freriadoc/Avalon | External Phase 0 benchmark baseline only (not vendored) |
 
 ## Explicitly Excluded / Concept-Only Sources (Zero Code Copied)

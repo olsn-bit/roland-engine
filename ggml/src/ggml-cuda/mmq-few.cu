@@ -931,7 +931,11 @@ static __global__ void mul_mat_q_few(
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
 
@@ -1278,7 +1282,11 @@ static __global__ void mul_mat_q_few_wmma(
     GGML_UNUSED_VARS(x, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // defined(AMD_WMMA_AVAILABLE)
 }
 
