@@ -1,3 +1,62 @@
+# Roland (`roland-engine`)
+
+High-throughput local MoE inference engine built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp), engineered to push **35B-class Mixture-of-Experts models** (`Qwen4-35B-A3B`) toward the physical memory bandwidth and compute ceiling of a **12 GB consumer GPU** (AMD RX 6700 XT, `gfx1031`, Windows 11 + ROCm/TheRock) with **full BF16 KLD truth-oracle verification**.
+
+Works with **both**:
+1. **Standard Unsloth / GGUF MoE weights** (e.g., `UD-IQ4_XS`) via Wave32 HIP in-graph single-stream MoE expert caching (no re-quantizing required).
+2. **`EM-SMP` (`EMEANS`) weights** (`em1d_q3`–`q8`, `em2d_k8`–`k32`) with zero-VRAM `Dual-SA` + `LAD` speculative decoding. Existing 22 GB `EM-SMP` and `Inkling-2-Mini` GGUF files remain 100% compatible.
+
+> **Platform Status:** Runtime-verified on **AMD RX 6700 XT 12 GB (Windows 11, ROCm / HIP)**. Windows CUDA (12.4) and Linux CUDA (12.8) builds are **CI-compiled** (NVIDIA hardware testers welcome). All code is **MIT / Apache-2.0**.
+
+---
+
+## Benchmarks — `Qwen4-35B-A3B` on RX 6700 XT 12 GB (Windows 11, P3 Clock `~315 GB/s`)
+
+> Same GPU, same `P3` memory clock (`~315 GB/s` verified via `HIP DtoD`), `0` TDR / `LiveKernelEvent 1001` crashes.
+
+| Engine / Commit | Quant / Mode | `pp512` (t/s) | `pp8192` (t/s) | `pp32768` (t/s) | `tg128` (t/s) | Speculative `tg` (t/s) | BF16 Mean KLD | Same Top-1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Clean `Avalon` (`2d0c982`) | `UD-IQ4_XS` (Std GGUF) | `321.8` | `313.4` | — | `35.85` | — | `0.1078` | `87.36%` |
+| **Roland `v0.6.0`** (`3b2042090`) | **`UD-IQ4_XS` (Std GGUF)** | — | **`1,073.4`** | — | **`59.9`** (`59.88`) | **`67.0` med / `69.7` peak** (`draft-mtp`) | **`0.1078`** | **`87.36%`** |
+| **Roland `v0.6.0`** | **`EM-SMP` (`q8_0` KV)** | — | — | **`894.4`** (`3.91x`) | **`53.1`** (`@32K`, `+21.5%`) | **`71.2`** daily (`73.5` peak, `MTP-2`) / **`102.5`** burst (`MTP-6 + Dual-SA`) | `0.1770` | `83.05%` |
+
+*BF16 KLD Truth Oracle measured against full `BF16` reference (`PPL 7.7540 ± 0.4078`) on `NVIDIA A100-SXM4-80GB` (`eval_5x1k.txt`). Multi-turn cached prompt startup dropped 9.7% (`362 ms -> 327 ms`).*
+
+---
+
+## What Roland Changes Under the Hood
+
+- **Wave32 HIP In-Graph Single-Stream MoE Cache:** Eliminates WDDM cross-stream sync overhead (`42 -> 2` decode graph splits), lifting standard GGUF `UD-IQ4_XS` decode by **+199%** over uncached (`20.0 -> 59.9 t/s`, **+67%** over baseline Avalon) and 8K prefill by **3.42x** (`1,073.4 t/s`).
+- **Tiled RDNA2 MMVQ `MUL_MAT_ID` (`3b2042090`):** Tiles `MUL_MAT_ID` batches by `get_mmvq_mmid_max_batch` to respect `__launch_bounds__`, unlocking `UD-IQ4_XS` `draft-mtp` at **`67.0 t/s` median (`69.7 t/s` peak)**.
+- **Sparse QSA Flash Attention (`kv_rows`) on RDNA2:** Unlocks tiled Flash Attention `kv_rows` on `gfx1031` with `0` VGPR spills (`32K` prefill **3.91x** from `230.8` to `894.4 t/s`; `tg128@32K` **+21.5%** from `43.7` to `53.1 t/s`).
+- **HIP-Graph `n <= 16` + Zero-VRAM `Dual-SA`:** Removes the speculative verification cliff for `MTP-6 + Dual-SA`, pushing code and structured bursts up to **+66%** (`61.7 -> 102.5 t/s`) and daily `MTP-2` generation to **`71.2 t/s`** (`73.5 t/s` peak).
+
+---
+
+## Quick Start (1-Command Presets)
+
+Binaries retain standard names (`llama-server`, `llama-cli`, `llama-bench`) for full ecosystem compatibility. Use the included `roland.ps1` (or `roland-server.bat`) wrapper from either a Windows ROCm (`.\bin\llama-server.exe`) or flat (`.\llama-server.exe`) layout:
+
+```powershell
+# Standard MoE GGUF (highest precision: 0.1078 KLD, 59.9-69.7 t/s on 12 GB)
+.\roland.ps1 -Preset standard -Model .\Qwen4-35B-A3B-UD-IQ4_XS.gguf
+
+# EM-SMP (fastest decode: 71.2-102.5 t/s on 12 GB)
+.\roland.ps1 -Preset emsmp -Model .\Qwen4-35B-A3B-EM-SMP.gguf
+```
+
+Or via batch wrapper:
+
+```bat
+roland-server.bat -Preset standard -Model .\Qwen4-35B-A3B-UD-IQ4_XS.gguf
+```
+
+---
+
+## Upstream `llama.cpp`
+
+Built on top of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License; third-party bundled headers retain their respective MIT / Apache-2.0 / Public Domain licenses below).
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
