@@ -1776,9 +1776,11 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
-    if (ids && ncols_dst > MMVQ_MAX_BATCH_SIZE) {
-        for (int64_t col = 0; col < ncols_dst; col += MMVQ_MAX_BATCH_SIZE) {
-            const int64_t cur_cols = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ncols_dst - col);
+    const int     cc_dev    = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int64_t tile_cols = ids ? std::max<int64_t>(1, (int64_t) get_mmvq_mmid_max_batch(src0->type, cc_dev)) : MMVQ_MAX_BATCH_SIZE;
+    if (ids && ncols_dst > tile_cols) {
+        for (int64_t col = 0; col < ncols_dst; col += tile_cols) {
+            const int64_t cur_cols = std::min<int64_t>(tile_cols, ncols_dst - col);
             ggml_cuda_mm_fusion_args_device fl_tile = fusion_local;
             if (fl_tile.shared_dst) {
                 fl_tile.shared_dst += col * fl_tile.shared_stride_col_dst;
