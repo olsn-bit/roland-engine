@@ -2524,8 +2524,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
             return false;
         }
-    } else if (GGML_CUDA_CC_IS_RDNA2(cc) && ggml_is_quantized(src0->type) && dst->ne[2] <= 2 * MMVQ_MAX_BATCH_SIZE) {
-        // Phase 2.3: tiled MMVQ for RDNA2 speculative verification batches ne2 in [9, 16] (avoids MMQ cliff & keeps HIP graphs)
+    } else if (GGML_CUDA_CC_IS_RDNA2(cc) && ggml_is_quantized(src0->type) && src1->ne[1] == 1 && dst->ne[2] <= 2 * MMVQ_MAX_BATCH_SIZE) {
+        // Phase 2.3: tiled MMVQ for RDNA2 speculative verification batches ne2 in [9, 16] (avoids MMQ cliff & keeps HIP graphs; ne11==1 only)
         return false;
     }
 
@@ -2595,7 +2595,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
-        } else if (!use_mmq_few && GGML_CUDA_CC_IS_RDNA2(cc) && ggml_is_quantized(src0->type) && ne2 <= 2 * MMVQ_MAX_BATCH_SIZE) {
+        } else if (!use_mmq_few && GGML_CUDA_CC_IS_RDNA2(cc) && ggml_is_quantized(src0->type) && src1->ne[1] == 1 && ne2 <= 2 * MMVQ_MAX_BATCH_SIZE) {
             const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
             return fold;

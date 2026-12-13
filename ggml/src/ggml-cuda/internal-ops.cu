@@ -50,8 +50,20 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
 // the kernels read host memory at its host address and use warps of 32 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
+
+static bool cache_single_stream() {
+    static const bool val = []() {
+        const char * e = getenv("EMEANS_CACHE_SINGLE_STREAM");
+#ifdef GGML_USE_HIP
+        return e == nullptr || atoi(e) != 0; // default single-stream on HIP/WDDM to avoid cross-stream event sync overhead
+#else
+        return e != nullptr && atoi(e) != 0;
+#endif
+    }();
+    return val;
+}
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
@@ -192,22 +204,22 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    const uint32_t m = (uint32_t) ggml_cuda_ballot(empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+        return ggml_cuda_shfl(s, __ffs(m) - 1, WARP_SIZE);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+        const int64_t score_o = ggml_cuda_shfl_xor(score, offset, WARP_SIZE);
+        const int     src_o   = ggml_cuda_shfl_xor(src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = ggml_cuda_shfl(s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
 }
 
@@ -233,9 +245,11 @@ static __global__ void cache_assign(
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
+#ifndef GGML_USE_HIP
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
     }
+#endif
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
@@ -381,6 +395,11 @@ static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+#endif
     const ggml_tensor * ids = op->src[0];
     if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
         return false;
@@ -465,6 +484,11 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
 }
 
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+#endif
     const ggml_tensor * fills = op->src[0];
     const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -479,12 +503,21 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     if (host == nullptr) {
         return true;
     }
+#ifdef GGML_USE_HIP
+    hipPointerAttribute_t attr;
+    if (hipPointerGetAttributes(&attr, host) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return attr.type == hipMemoryTypeHost && attr.devicePointer == host;
+#else
     cudaPointerAttributes attr;
     if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+#endif
 }
 
 static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -526,6 +559,13 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
+    if (cache_single_stream()) {
+        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+        ggml_cuda_kernel_launch(cache_fill, launch_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+        return;
+    }
+
     // a copy to the rows of an open copy runs after it
     for (const ggml_tensor * open : as.fills) {
         if (cache_overlap(open->src[1], rows)) {
@@ -549,6 +589,11 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 // args: lru, the result of the assign (not read), crf, last_use, clock, decay
 // params: layer, n_slots, n_class
 static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+#endif
     return cache_state_supported(op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
 }
@@ -559,6 +604,12 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
     const int32_t il = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
 
     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
+
+    if (cache_single_stream()) {
+        const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+        ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
+        return;
+    }
 
     cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, side, ctx.stream());
