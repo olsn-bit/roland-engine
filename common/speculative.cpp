@@ -1952,6 +1952,121 @@ public:
     }
 };
 
+// Clean C++ Blumer Suffix Automaton (O(n) build, O(1) amortized extend, O(k) query, 0 VRAM).
+// Adapted from Matthew-Matta/hybrid-suffix-speculative-decoding (MIT License).
+struct em_suffix_automaton {
+    struct state {
+        std::unordered_map<llama_token, int> next;
+        int         link     = -1;
+        int         len      = 0;
+        llama_token last_tok = LLAMA_TOKEN_NULL;
+    };
+
+    std::vector<state>       states;
+    std::vector<llama_token> history;
+    int                      last = 0;
+
+    em_suffix_automaton() { reset(); }
+
+    void reset() {
+        states.clear();
+        states.reserve(4096);
+        states.push_back(state{});
+        history.clear();
+        last = 0;
+    }
+
+    void extend_one(llama_token tok) {
+        const int cur = (int) states.size();
+        states.push_back(state{});
+        states[cur].len = states[last].len + 1;
+        int p = last;
+        while (p != -1 && states[p].next.find(tok) == states[p].next.end()) {
+            states[p].next[tok] = cur;
+            states[p].last_tok  = tok;
+            p = states[p].link;
+        }
+        if (p == -1) {
+            states[cur].link = 0;
+        } else {
+            const int q = states[p].next[tok];
+            if (states[p].len + 1 == states[q].len) {
+                states[cur].link = q;
+            } else {
+                const int clone = (int) states.size();
+                states.push_back(states[q]);
+                states[clone].len = states[p].len + 1;
+                while (p != -1) {
+                    auto it = states[p].next.find(tok);
+                    if (it == states[p].next.end() || it->second != q) break;
+                    it->second         = clone;
+                    states[p].last_tok = tok;
+                    p = states[p].link;
+                }
+                states[q].link   = clone;
+                states[cur].link = clone;
+            }
+        }
+        last = cur;
+        history.push_back(tok);
+    }
+
+    void sync_prefix(const llama_tokens & prompt) {
+        if (prompt.size() < history.size() ||
+            (!history.empty() && (prompt[0] != history[0] || prompt[history.size() - 1] != history.back()))) {
+            reset();
+        }
+        for (size_t i = history.size(); i < prompt.size(); ++i) {
+            extend_one(prompt[i]);
+        }
+    }
+
+    int query(const llama_tokens & prompt, llama_token id_last, int min_match, int max_draft, llama_tokens & out) const {
+        out.clear();
+        if (states.size() <= 1 || max_draft <= 0) return 0;
+
+        // Walk the suffix of [prompt..., id_last] (up to 64 tokens) through the automaton
+        const size_t n_p = prompt.size();
+        const size_t start = (n_p > 63) ? (n_p - 63) : 0;
+        int cur = 0;
+        int matched = 0;
+
+        auto step = [&](llama_token tok) {
+            while (cur != -1 && states[cur].next.find(tok) == states[cur].next.end()) {
+                cur = states[cur].link;
+                if (cur != -1) matched = states[cur].len;
+            }
+            if (cur == -1) {
+                cur = 0;
+                matched = 0;
+            } else {
+                cur = states[cur].next.at(tok);
+                matched++;
+            }
+        };
+
+        for (size_t i = start; i < n_p; ++i) {
+            step(prompt[i]);
+        }
+        step(id_last);
+
+        if (matched < min_match) {
+            return 0;
+        }
+
+        // Follow freshest continuation (last_tok) greedily for up to max_draft tokens
+        for (int k = 0; k < max_draft; ++k) {
+            const llama_token nt = states[cur].last_tok;
+            if (nt == LLAMA_TOKEN_NULL) break;
+            auto it = states[cur].next.find(nt);
+            if (it == states[cur].next.end()) break;
+            out.push_back(nt);
+            cur = it->second;
+        }
+        return matched;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -1996,6 +2111,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+
+    // 0-VRAM C++ Dual-Suffix Automaton cascade (MIT, hybrid-suffix-speculative-decoding)
+    std::vector<em_suffix_automaton> dual_sa;
+    bool    dual_sa_enabled   = true;
+    int32_t dual_sa_min_match = 4;
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2074,6 +2194,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
+
+        dual_sa.resize(n_seq);
+        if (const char * e = std::getenv("EMEANS_DUAL_SA"); e && e[0] == '0') {
+            dual_sa_enabled = false;
+        }
+        if (const char * e = std::getenv("EMEANS_DUAL_SA_MIN_MATCH"); e && e[0]) {
+            dual_sa_min_match = std::max(2, std::atoi(e));
+        }
 
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
@@ -2287,6 +2415,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            // 0-VRAM Dual-SA fast path: if the recent suffix matches prompt/history (>= dual_sa_min_match),
+            // emit up to min(7, n_max) draft tokens at ~0 ms draft cost and skip the GPU MTP pass.
+            if (dual_sa_enabled && dp.prompt != nullptr && dp.result != nullptr && !dp.prompt->empty()) {
+                dual_sa[seq_id].sync_prefix(*dp.prompt);
+                const int sa_max = std::min(7, (int) this->n_max);
+                llama_tokens sa_draft;
+                const int mlen = dual_sa[seq_id].query(*dp.prompt, dp.id_last, dual_sa_min_match, sa_max, sa_draft);
+                if (mlen >= dual_sa_min_match && (int) sa_draft.size() >= 2) {
+                    *dp.result  = std::move(sa_draft);
+                    dp.result_q = nullptr;
+                    continue;
+                }
             }
 
             n_drafting++;
