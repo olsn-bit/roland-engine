@@ -429,6 +429,17 @@ jobs:
           prerelease: false
           files: release/*
           body: |
+            ### What's New in v0.6.0
+
+            Major speed upgrade for AMD RDNA 2 GPUs and standard MoE GGUF models with zero quality loss. Validated on Qwen4 35B A3B using an RX 6700 XT (12 GB).
+
+            * **3x faster standard GGUF models:** Standard Qwen4 35B A3B IQ4_XS generation jumped 199% (20.0 to 59.9 t/s) and 8K prompt processing hit 1,073 t/s, running 67% faster than Avalon.
+            * **Nearly 4x faster 32K long context:** 32K prompt processing jumped from 230.8 to 894.4 t/s (3.9x) and 32K generation improved by 21.5% (43.7 to 53.1 t/s).
+            * **Faster burst and daily generation:** Code and structured bursts jumped up to 66% (61.7 to 102.5 t/s) and daily generation reached 71.2 t/s (73.5 t/s peak).
+            * **Faster repeat turns:** Multi turn cached prompt startup dropped by 9.7% (362 ms down to 327 ms) with full accuracy verified against BF16.
+
+            ---
+
             Prebuilt self-contained `llama.cpp` binaries with native **E-Means** HIP/CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required — standard GPU drivers only.
 
             ### Downloads
