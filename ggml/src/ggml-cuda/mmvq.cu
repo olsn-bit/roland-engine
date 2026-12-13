@@ -1352,7 +1352,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return use;
     };
 
-    // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
+    // Optional SMITHY_CONFIG runtime override for RDNA2 (MIT, inspired by GianniDPC/llamacpp-rocm-smithy):
+    //   SMITHY_CONFIG=halve=0  -> force 2 warps on B=1
+    //   SMITHY_CONFIG=halve=1  -> force 4 warps on B=1 (when supported by type)
+    //   SMITHY_CONFIG=auto     -> Patch 0001 default heuristic
     const auto should_halve_iters = [&] {
         if (table_id != MMVQ_PARAMETERS_GB10 && table_id != MMVQ_PARAMETERS_RDNA2) {
             return false;
@@ -1361,6 +1364,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // Expert rows are gathered per token, so a wider block adds reduction work without reuse.
         if (has_ids) {
             return false;
+        }
+
+        if (table_id == MMVQ_PARAMETERS_RDNA2) {
+            static const int smithy_halve = []() -> int {
+                const char * env = std::getenv("SMITHY_CONFIG");
+                if (!env || !env[0]) return -1;
+                if (std::strstr(env, "halve=1")) return 1;
+                if (std::strstr(env, "halve=0")) return 0;
+                return -1;
+            }();
+            if (smithy_halve >= 0) {
+                return smithy_halve != 0;
+            }
         }
 
         const int blocks_per_iter = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
