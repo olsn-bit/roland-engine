@@ -381,6 +381,17 @@ struct EmLayerTriple {
     int32_t    * d_s_tott         = nullptr;
     int32_t    * d_s_wavnt        = nullptr;
 
+    // Phase 2.1: Zero-pollute cold-only SDMA prefill snapshot (invalidated on decode, read-only during prefill)
+    bool                                e2s_snap_dirty = false;
+    int                                 cold_count     = 0;
+    std::vector<int32_t>                h_e2s_ring;
+    std::vector<std::pair<int, int>>    cold_runs; // {start_expert, count} contiguous cold runs in [0, n_experts)
+
+    // Phase 2.4: HIP-Graph fork-join async split-fill events (overlaps {other, down} PCIe fill with PHASE-1 compute)
+    hipEvent_t   ev_resolve      = nullptr;
+    hipEvent_t   ev_fill_rest    = nullptr;
+    bool         async_fill_pend = false;
+
     // Dedicated FP16 (WHT128-rotated) x rows shared by {gate, up} of this triple. PHASE 1 writes it
     // with em_f32_wht128_to_f16_moe_kernel, PHASE 2 (the other of gate/up, identical src1->data/shape/strides/rotation)
     // reads it and skips the cast launch entirely. Static buffer + static grid => 100% HIP-Graph capturable.
@@ -428,6 +439,8 @@ struct EmLayerTriple {
             (void)hipMalloc((void **)&d_s_tott,  sizeof(int32_t));
             (void)hipMalloc((void **)&d_s_wavnt, sizeof(int32_t));
         }
+        if (!ev_resolve)   (void)hipEventCreateWithFlags(&ev_resolve,   hipEventDisableTiming);
+        if (!ev_fill_rest) (void)hipEventCreateWithFlags(&ev_fill_rest, hipEventDisableTiming);
     }
     ~EmLayerTriple() {
         if (d_s_pairs) (void)hipFree(d_s_pairs);
@@ -460,6 +473,187 @@ struct EmnsState {
     std::unordered_map<int, EmLayerTriple> layer_triples;
 };
 static EmnsState & emns_state() { static EmnsState s; return s; }
+
+// Phase 2.1: True Async Double-Buffered Cold-Only SDMA Prefill Ring
+struct EmPrefillSdmaRing {
+    struct Slot {
+        uint8_t *          d_buf       = nullptr;
+        size_t             cap         = 0;
+        int32_t *          d_e2s       = nullptr;
+        size_t             e2s_cap     = 0;
+        hipEvent_t         copy_done   = nullptr;
+        hipEvent_t         comp_done   = nullptr;
+        bool               comp_pend   = false;
+        const EmTensor *   staged_em   = nullptr;
+        EmPlanePack        staged_pk   = {};
+    };
+    hipStream_t copy_stream = nullptr;
+    Slot        slots[2];
+    int         cur = 0;
+    bool        inited = false;
+    bool        disabled = false;
+    uint8_t     first_role = 0; // observed first MoE role in layer (1=up or 2=gate)
+    std::vector<int> sorted_blks;
+    bool        blks_built = false;
+
+    bool init() {
+        if (disabled) return false;
+        if (inited) return true;
+        if (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) != hipSuccess) {
+            (void)hipGetLastError(); disabled = true; return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (hipEventCreateWithFlags(&slots[i].copy_done, hipEventDisableTiming) != hipSuccess ||
+                hipEventCreateWithFlags(&slots[i].comp_done, hipEventDisableTiming) != hipSuccess) {
+                (void)hipGetLastError(); disabled = true; return false;
+            }
+        }
+        inited = true;
+        return true;
+    }
+
+    void invalidate() {
+        slots[0].staged_em = nullptr;
+        slots[1].staged_em = nullptr;
+    }
+
+    bool ensure_slot(Slot & s, size_t need_bytes, size_t need_e2s) {
+        if (s.cap < need_bytes) {
+            size_t free_b = 0, total_b = 0;
+            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) { (void)hipGetLastError(); return false; }
+            // Keep >= 320 MiB VRAM headroom (well under 10.8 GiB WDDM ceiling)
+            const size_t alloc_b = (need_bytes + (4ULL << 20) - 1) & ~((4ULL << 20) - 1);
+            if (free_b < alloc_b + (320ULL << 20)) return false;
+            if (s.d_buf) { (void)hipFree(s.d_buf); s.d_buf = nullptr; s.cap = 0; }
+            if (hipMalloc((void **)&s.d_buf, alloc_b) != hipSuccess) {
+                (void)hipGetLastError(); s.d_buf = nullptr; s.cap = 0; return false;
+            }
+            s.cap = alloc_b;
+        }
+        if (s.e2s_cap < need_e2s) {
+            if (s.d_e2s) { (void)hipFree(s.d_e2s); s.d_e2s = nullptr; s.e2s_cap = 0; }
+            const size_t cap = (need_e2s + 255) & ~(size_t)255;
+            if (hipMalloc((void **)&s.d_e2s, cap * sizeof(int32_t)) != hipSuccess) {
+                (void)hipGetLastError(); s.d_e2s = nullptr; s.e2s_cap = 0; return false;
+            }
+            s.e2s_cap = cap;
+        }
+        return true;
+    }
+
+    static bool refresh_triple_snapshot(EmLayerTriple & tr, const EmExpertCache & c, hipStream_t stream) {
+        const EmExpertCache & ref_c = (tr.canon_t && tr.canon_t->cache) ? *tr.canon_t->cache : c;
+        const int ne = ref_c.n_experts;
+        if (!tr.e2s_snap_dirty && (int)tr.h_e2s_ring.size() == ne) return true;
+        if (ne <= 0 || ne > 2048 || !ref_c.d_exp_to_slot) return false;
+        std::vector<int32_t> snap((size_t)ne);
+        if (!tr.e2s_snap_dirty && (int)ref_c.h_exp_to_slot.size() == ne) {
+            // Cold-start prefill before any decode: host mirror is already exact, ZERO GPU sync!
+            snap = ref_c.h_exp_to_slot;
+        } else {
+            if (hipMemcpyAsync(snap.data(), ref_c.d_exp_to_slot, (size_t)ne * sizeof(int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                (void)hipGetLastError(); return false;
+            }
+        }
+        tr.h_e2s_ring.resize((size_t)ne);
+        tr.cold_runs.clear();
+        int cold_idx = 0;
+        int e = 0;
+        while (e < ne) {
+            if (snap[(size_t)e] >= 0) {
+                tr.h_e2s_ring[(size_t)e] = snap[(size_t)e];
+                ++e;
+            } else {
+                const int run_start = e;
+                while (e < ne && snap[(size_t)e] < 0) {
+                    tr.h_e2s_ring[(size_t)e] = -(cold_idx + 10);
+                    ++cold_idx;
+                    ++e;
+                }
+                tr.cold_runs.emplace_back(run_start, e - run_start);
+            }
+        }
+        tr.cold_count = cold_idx;
+        tr.e2s_snap_dirty = false;
+        return true;
+    }
+
+    const EmTensor * predict_next(const EmTensor * em) {
+        auto & st = emns_state();
+        if (!blks_built) {
+            sorted_blks.clear();
+            for (const auto & kv : st.layer_triples) {
+                if (kv.second.smart_ok) sorted_blks.push_back(kv.first);
+            }
+            std::sort(sorted_blks.begin(), sorted_blks.end());
+            blks_built = true;
+        }
+        if (em->blk_id < 0 || em->role < 1 || em->role > 3) return nullptr;
+        auto it_tr = st.layer_triples.find(em->blk_id);
+        if (it_tr == st.layer_triples.end() || !it_tr->second.smart_ok) return nullptr;
+        const EmLayerTriple & tr = it_tr->second;
+        if (first_role == 0 && (em->role == 1 || em->role == 2)) first_role = em->role;
+        const uint8_t r0 = (first_role == 1 || first_role == 2) ? first_role : 2;
+        const uint8_t r1 = (r0 == 2) ? 1 : 2;
+        if (em->role == r0) return (r1 == 1) ? tr.up : tr.gate;
+        if (em->role == r1) return tr.down;
+        // em->role == 3 (down): predict next layer's r0
+        auto it_b = std::upper_bound(sorted_blks.begin(), sorted_blks.end(), em->blk_id);
+        if (it_b == sorted_blks.end()) return nullptr;
+        auto it_nt = st.layer_triples.find(*it_b);
+        if (it_nt == st.layer_triples.end() || !it_nt->second.smart_ok) return nullptr;
+        return (r0 == 1) ? it_nt->second.up : it_nt->second.gate;
+    }
+
+    bool enqueue_copy(Slot & s, const EmTensor * em, EmLayerTriple & tr, hipStream_t comp_stream) {
+        if (!em || !em->cache || !em->cache->h_plane_cpu[0]) return false;
+        const EmExpertCache & c = *em->cache;
+        if (!refresh_triple_snapshot(tr, c, comp_stream)) return false;
+        if (tr.cold_count <= 0) {
+            // All experts hot in VRAM!
+            s.staged_em = em;
+            s.staged_pk = EmPlanePack{};
+            return true;
+        }
+        size_t slab_total = 0;
+        size_t plane_off[4] = {0, 0, 0, 0};
+        for (int p = 0; p < 4; ++p) {
+            if (c.exp_bytes[p] > 0 && c.h_plane_cpu[p] != nullptr) {
+                plane_off[p] = slab_total;
+                const size_t sz = (size_t)c.exp_bytes[p] * (size_t)tr.cold_count;
+                slab_total += (sz + 255ULL) & ~255ULL;
+            }
+        }
+        if (slab_total == 0 || !ensure_slot(s, slab_total, (size_t)c.n_experts)) return false;
+        if (s.comp_pend) {
+            (void)hipStreamWaitEvent(copy_stream, s.comp_done, 0);
+            s.comp_pend = false;
+        }
+        s.staged_pk = EmPlanePack{};
+        for (int p = 0; p < 4; ++p) {
+            if (c.exp_bytes[p] > 0 && c.h_plane_cpu[p] != nullptr) {
+                uint8_t * dst_base = s.d_buf + plane_off[p];
+                s.staged_pk.p[p] = dst_base;
+                const size_t eb = (size_t)c.exp_bytes[p];
+                size_t cold_off = 0;
+                for (const auto & run : tr.cold_runs) {
+                    const size_t bytes = (size_t)run.second * eb;
+                    (void)hipMemcpyAsync(dst_base + cold_off * eb,
+                                         c.h_plane_cpu[p] + (size_t)run.first * eb,
+                                         bytes, hipMemcpyHostToDevice, copy_stream);
+                    cold_off += (size_t)run.second;
+                }
+            }
+        }
+        (void)hipMemcpyAsync(s.d_e2s, tr.h_e2s_ring.data(),
+                             (size_t)c.n_experts * sizeof(int32_t), hipMemcpyHostToDevice, copy_stream);
+        (void)hipEventRecord(s.copy_done, copy_stream);
+        s.staged_em = em;
+        return true;
+    }
+};
+static EmPrefillSdmaRing & em_prefill_sdma_ring() { static EmPrefillSdmaRing r; return r; }
 
 // --- Minimal JSON manifest parser for legacy .emns sidecar ---
 static void em_skip_ws(const char * s, size_t n, size_t & i) {
@@ -1604,6 +1798,7 @@ void em_gemm_lds_moe_kernel(
     } else if (d_e2s != nullptr) {
         const int cs = d_e2s[e];
         if (cs >= 0) e = cs;
+        else if (cs <= -10 && h_pack.p[0] != nullptr) { e = -(cs + 10); w_pack = h_pack; }
         else if (cs == -1 && h_pack.p[0] != nullptr) w_pack = h_pack;
         else return; // cs == -2: handled by CPU fused AVX2 engine!
     }
@@ -2013,6 +2208,58 @@ __global__ void em_lru_fill_misses_triple_kernel(
         em_fill_copy_plane(src + (uint64_t)miss_exp[m] * eb,
                            t.d_cache + t.d_off[p] + (uint64_t)miss_slot[m] * eb, eb, tid, bd);
     }
+}
+
+static __global__ void em_lru_fill_misses_single_kernel(
+    const int32_t * __restrict__ miss_exp, const int32_t * __restrict__ miss_slot,
+    const int32_t * __restrict__ n_misses_ptr,
+    const EmFillTarget t0)
+{
+    const int nm = (n_misses_ptr != nullptr) ? n_misses_ptr[0] : 0;
+    if (nm <= 0) return;
+    const int units = nm * 4;
+    const uint64_t bd = blockDim.x, tid = threadIdx.x;
+    for (int u = blockIdx.x; u < units; u += gridDim.x) {
+        const int p = u & 3, m = u >> 2;
+        const uint64_t eb = t0.eb[p];
+        const uint8_t * src = t0.h_src[p];
+        if (!eb || !src || !t0.d_cache) continue;
+        em_fill_copy_plane(src + (uint64_t)miss_exp[m] * eb,
+                           t0.d_cache + t0.d_off[p] + (uint64_t)miss_slot[m] * eb, eb, tid, bd);
+    }
+}
+
+static __global__ void em_lru_fill_misses_pair_kernel(
+    const int32_t * __restrict__ miss_exp, const int32_t * __restrict__ miss_slot,
+    const int32_t * __restrict__ n_misses_ptr,
+    const EmFillTarget t0, const EmFillTarget t1)
+{
+    const int nm = (n_misses_ptr != nullptr) ? n_misses_ptr[0] : 0;
+    if (nm <= 0) return;
+    const int units = nm * 2 * 4;
+    const uint64_t bd = blockDim.x, tid = threadIdx.x;
+    for (int u = blockIdx.x; u < units; u += gridDim.x) {
+        const int p = u & 3;
+        const int mr = u >> 2, m = mr >> 1, r = mr & 1;
+        const EmFillTarget & t = (r == 0) ? t0 : t1;
+        const uint64_t eb = t.eb[p];
+        const uint8_t * src = t.h_src[p];
+        if (!eb || !src || !t.d_cache) continue;
+        em_fill_copy_plane(src + (uint64_t)miss_exp[m] * eb,
+                           t.d_cache + t.d_off[p] + (uint64_t)miss_slot[m] * eb, eb, tid, bd);
+    }
+}
+
+static hipStream_t em_decode_fill_stream() {
+    static hipStream_t s = []() -> hipStream_t {
+        hipStream_t st = nullptr;
+        if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
+            (void)hipGetLastError();
+            return nullptr;
+        }
+        return st;
+    }();
+    return s;
 }
 
 // ============================================================================
@@ -2549,7 +2796,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
 
     auto & pp = em_perf_prof();
     const bool do_prof = pp.enabled;
-    const int p_phase = (n_tokens <= 4) ? 0 : 1;
+    const int p_phase = (n_tokens <= 16) ? 0 : 1;
     const int p_zone  = EmPerfProf::zone_of(em->name);
     if (do_prof) { pp.ensure_events(); (void)hipEventRecord(pp.ev[0], stream); }
 
@@ -2566,7 +2813,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     EmLayerTriple * tr_x = nullptr;
     // Exactly the preconditions of the smart single-wave triple branch below, so the dedup can never
     // desync from the branch that actually consumes x_h2 (any other path keeps its own cast).
-    if (em->cache && em->cache->mode == EM_MODE_SMART && n_tokens <= 4 && P_x <= 256 && n_experts <= 256 &&
+    if (em->cache && em->cache->mode == EM_MODE_SMART && n_tokens <= 16 && P_x <= 256 && n_experts <= 256 &&
         (em->role == 1 || em->role == 2) && em->blk_id >= 0) {
         auto & stx = emns_state();
         auto itx = stx.layer_triples.find(em->blk_id);
@@ -2580,7 +2827,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     if (x_phase2 && tr_x->x_f16_ready(x_elems, src1->data, n_tokens, ne11, K, x_nb1, x_nb2, x_wht)) {
         x_f16_ptr = tr_x->d_x_f16; // reuse PHASE 1's WHT128 FP16 rows: zero kernel launches here
     } else {
-        if (tr_x && tr_x->ensure_x_f16(x_elems, (size_t)4 * (size_t)ne11 * (size_t)K)) x_f16_ptr = tr_x->d_x_f16;
+        if (tr_x && tr_x->ensure_x_f16(x_elems, (size_t)16 * (size_t)ne11 * (size_t)K)) x_f16_ptr = tr_x->d_x_f16;
         if (x_wht) {
             em_f32_wht128_to_f16_moe_kernel<<<dim3(K / 128, ne11, n_tokens), 128, 0, stream>>>(
                 (const float *)src1->data, x_f16_ptr, K, ne11, n_tokens, x_nb1, x_nb2);
@@ -2649,46 +2896,46 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             }
         };
 
-        // --- S. SMART ENGINE: Zero-Sync Direct-Cold Prefill (n_tokens > 4, never pollutes decode LRU!) ---
-        //        + Single-Stream Intra-Layer Shared Decode (1x build_tiles/lru_resolve, 100% HIP-Graph!) ---
+        // --- S. SMART ENGINE: Zero-Sync Direct-Cold Prefill (n_tokens > 16, never pollutes decode LRU!) ---
+        //        + Single-Stream Intra-Layer Shared Decode (n_tokens <= 16, 1x build_tiles/lru_resolve, 100% HIP-Graph!) ---
         if (c.mode == EM_MODE_SMART) {
             auto & st = emns_state();
             auto it_tr = (em->blk_id >= 0) ? st.layer_triples.find(em->blk_id) : st.layer_triples.end();
             EmLayerTriple * tr = (it_tr != st.layer_triples.end() && it_tr->second.smart_ok) ? &it_tr->second : nullptr;
 
-            if (n_tokens > 4) {
+            if (n_tokens > 16) {
                 if (tr) tr->smart_active = false;
                 static const int sdma_min_tok = []() {
                     const char * e = std::getenv("EMEANS_PREFILL_SDMA");
-                    if (!e || !e[0] || e[0] == '0') return 1000000000;
+                    if (!e || !e[0] || e[0] == '0') return 1000000000; // opt-in: RX 6700 XT 96MB IC beats explicit SDMA on Qwen4
                     const int v = std::atoi(e);
                     return (v > 4) ? v : 64;
                 }();
-                const size_t total_slab_bytes = (size_t)c.total_exp_bytes() * (size_t)c.n_experts;
+                auto & ring = em_prefill_sdma_ring();
                 const bool can_sdma = (n_tokens >= sdma_min_tok) &&
-                                      (total_slab_bytes > 0) &&
-                                      (total_slab_bytes <= (192ULL << 20)) &&
-                                      (c.h_plane_cpu[0] != nullptr);
+                                      (tr != nullptr) &&
+                                      (c.h_plane_cpu[0] != nullptr) &&
+                                      ring.init();
                 if (can_sdma) {
-                    // Zero-pollute SDMA prefill slab: 1x contiguous H2D copy via SDMA (~12-14 GB/s)
-                    // into ctx.pool() scratch VRAM, then 100% 315 GB/s VRAM GEMM (eliminates 4x+ PCIe re-reads!).
-                    size_t slab_total = 0;
-                    size_t plane_off[4] = {0, 0, 0, 0};
-                    size_t plane_sz[4]  = {0, 0, 0, 0};
-                    for (int p = 0; p < 4; ++p) {
-                        if (c.exp_bytes[p] > 0 && c.h_plane_cpu[p] != nullptr) {
-                            plane_off[p] = slab_total;
-                            plane_sz[p]  = (size_t)c.exp_bytes[p] * (size_t)c.n_experts;
-                            slab_total  += (plane_sz[p] + 255ULL) & ~255ULL;
+                    int s_idx = ring.cur;
+                    if (ring.slots[s_idx].staged_em != em) {
+                        // Check other slot before falling back to synchronous-start copy
+                        if (ring.slots[s_idx ^ 1].staged_em == em) {
+                            s_idx ^= 1;
+                            ring.cur = s_idx;
+                        } else if (!ring.enqueue_copy(ring.slots[s_idx], em, *tr, stream)) {
+                            goto fallback_hybrid_prefill;
                         }
                     }
-                    ggml_cuda_pool_alloc<uint8_t> d_slab(ctx.pool(), slab_total);
-                    EmPlanePack slab_pk;
-                    for (int p = 0; p < 4; ++p) {
-                        if (plane_sz[p] > 0) {
-                            uint8_t * dst_p = d_slab.get() + plane_off[p];
-                            slab_pk.p[p] = dst_p;
-                            (void)hipMemcpyAsync(dst_p, c.h_plane_cpu[p], plane_sz[p], hipMemcpyHostToDevice, stream);
+                    auto & cur_slot = ring.slots[s_idx];
+                    if (tr->cold_count > 0) {
+                        (void)hipStreamWaitEvent(stream, cur_slot.copy_done, 0);
+                    }
+                    // Immediately kick off async cold-only SDMA prefetch of next MoE tensor on copy_stream!
+                    if (const EmTensor * next_em = ring.predict_next(em)) {
+                        auto it_ntr = st.layer_triples.find(next_em->blk_id);
+                        if (it_ntr != st.layer_triples.end() && it_ntr->second.smart_ok) {
+                            (void)ring.enqueue_copy(ring.slots[s_idx ^ 1], next_em, it_ntr->second, stream);
                         }
                     }
                     const int32_t * ids_ptr = (const int32_t *)ids->data;
@@ -2707,11 +2954,19 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
                     ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
                     em_moe_build_tiles_kernel<16><<<1, 256, 0, stream>>>(ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(), n_tokens, n_used, n_experts, eff_ids_nb1);
+                    const int32_t * e2s_arg = (tr->cold_count > 0) ? cur_slot.d_e2s
+                        : ((tr->canon_t && tr->canon_t->cache) ? tr->canon_t->cache->d_exp_to_slot : c.d_exp_to_slot);
                     em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
                         em_gemm_lds_moe_kernel<ft.value, 16><<<dim3(gx, grid_tiles), 256, 0, stream>>>(
-                            slab_pk, d_pairs.get(), d_tiles.get(), d_nt.get(), x_h2, (float *)dst->data,
-                            N, K, ne11, is_w13, y_nb1, y_nb2, nullptr, EmPlanePack{});
+                            d_pk, d_pairs.get(), d_tiles.get(), d_nt.get(), x_h2, (float *)dst->data,
+                            N, K, ne11, is_w13, y_nb1, y_nb2, e2s_arg, cur_slot.staged_pk);
                     });
+                    (void)hipEventRecord(cur_slot.comp_done, stream);
+                    cur_slot.comp_pend = true;
+                    // Zero-stall WDDM queue flush (anti-TDR heartbeat)
+                    (void)hipEventQuery(cur_slot.comp_done);
+                    cur_slot.staged_em = nullptr;
+                    ring.cur = s_idx ^ 1;
                     if (do_prof) {
                         (void)hipEventRecord(pp.ev[2], stream); (void)hipEventSynchronize(pp.ev[2]);
                         float xc = 0, kr = 0;
@@ -2720,6 +2975,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     }
                     return true;
                 }
+            fallback_hybrid_prefill:
                 const int32_t * canon_e2s = (tr && tr->canon_t) ? tr->canon_t->cache->d_exp_to_slot : c.d_exp_to_slot;
                 launch_gpu_hybrid(canon_e2s, h_pk);
                 if (do_prof) {
@@ -2792,13 +3048,31 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     }
                     if (do_prof) (void)hipEventRecord(pp.ev[3], stream);
 
-                    launch_fill_triple(c);
+                    static const bool async_fill_en = em_env_flag("EMEANS_ASYNC_FILL", false);
+                    hipStream_t fstream = async_fill_en ? em_decode_fill_stream() : nullptr;
+                    if (fstream && tr->ev_resolve && tr->ev_fill_rest &&
+                        tr->up && tr->gate && tr->down && tr->up->cache && tr->gate->cache && tr->down->cache) {
+                        const EmTensor * other_t = (em->role == 1) ? tr->gate : tr->up;
+                        (void)hipEventRecord(tr->ev_resolve, stream);
+                        (void)hipStreamWaitEvent(fstream, tr->ev_resolve, 0);
+                        em_lru_fill_misses_pair_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, fstream>>>(
+                            c.d_miss_exp, c.d_miss_slot, c.d_n_misses,
+                            em_fill_target(*other_t->cache), em_fill_target(*tr->down->cache));
+                        (void)hipEventRecord(tr->ev_fill_rest, fstream);
+                        tr->async_fill_pend = true;
+                        em_lru_fill_misses_single_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, stream>>>(
+                            c.d_miss_exp, c.d_miss_slot, c.d_n_misses, em_fill_target(c));
+                    } else {
+                        launch_fill_triple(c);
+                    }
                     if (do_prof) (void)hipEventRecord(pp.ev[4], stream);
                     launch_compute(c);
 
                     tr->smart_active = true;
                     tr->smart_ids = ids->data;
                     tr->smart_first_role = em->role;
+                    tr->e2s_snap_dirty = true;
+                    em_prefill_sdma_ring().invalidate();
 
                     if (do_prof) {
                         (void)hipEventRecord(pp.ev[5], stream); (void)hipEventSynchronize(pp.ev[5]);
@@ -2821,6 +3095,10 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     (((em->role == 1 || em->role == 2) && em->role != tr->smart_first_role) || em->role == 3))
                 {
                     // PHASE 2/3 (second of gate/up, and down): reuse canonical miss list & tiles, 0 redundant resolve!
+                    if (tr->async_fill_pend) {
+                        (void)hipStreamWaitEvent(stream, tr->ev_fill_rest, 0);
+                        tr->async_fill_pend = false;
+                    }
                     const EmExpertCache & ref_c = *tr->canon_t->cache;
                     if (do_prof) (void)hipEventRecord(pp.ev[4], stream);
                     launch_compute(ref_c);
@@ -3088,7 +3366,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 ids_ptr = d_remapped.get(); eff_nb1 = n_used;
             }
             const int P = n_tokens * n_used;
-            if (n_tokens <= 4 && c.mode == EM_MODE_SMART) {
+            if (n_tokens <= 16 && c.mode == EM_MODE_SMART) {
                 // ALWAYS 1 single wave on decode (even when unpinned < P on T=3 Prelude/Coda!):
                 // Fills up to unpinned misses into VRAM LRU; overflows Direct-Cold via bit-31 with 0 pinned evictions!
                 const int max_tiles = P;

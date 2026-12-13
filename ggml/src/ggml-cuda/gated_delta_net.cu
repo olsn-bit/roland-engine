@@ -771,6 +771,369 @@ static __global__ __launch_bounds__(128, 2) void gated_delta_net_wy16_128_cuda(
     }
 }
 
+#ifdef GGML_USE_HIP
+typedef _Float16 gdn_f16x2_t __attribute__((ext_vector_type(2)));
+static __device__ __forceinline__ float gdn_fdot2(uint32_t a, uint32_t b, float acc) {
+    union { uint32_t u; gdn_f16x2_t v; } ua{a}, ub{b};
+#if !defined(__gfx1010__) && !defined(__gfx1011__) && !defined(__gfx1012__) && !defined(__gfx900__) && !defined(__gfx906__)
+    return __builtin_amdgcn_fdot2(ua.v, ub.v, acc, false);
+#else
+    return fmaf((float)ua.v[0], (float)ub.v[0], fmaf((float)ua.v[1], (float)ub.v[1], acc));
+#endif
+}
+#else
+static __device__ __forceinline__ float gdn_fdot2(uint32_t a, uint32_t b, float acc) {
+    __half2 ha, hb;
+    memcpy(&ha, &a, 4);
+    memcpy(&hb, &b, 4);
+    float2 fa = __half22float2(ha);
+    float2 fb = __half22float2(hb);
+    return fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
+}
+#endif
+
+static __device__ __forceinline__ uint32_t gdn_pack_h2(float a, float b) {
+    __half2 h2 = __halves2half2(__float2half(a), __float2half(b));
+    uint32_t u;
+    memcpy(&u, &h2, 4);
+    return u;
+}
+
+static __device__ __forceinline__ float2 gdn_unpack_h2(uint32_t u) {
+    __half2 h2;
+    memcpy(&h2, &u, 4);
+    return __half22float2(h2);
+}
+
+// Phase 2.2: Packed-FP16 v_dot2_f32_f16 Chunkwise WY-GDN (C=32, D=128) with 16x16 Schur-complement solve
+// LDS = 30.5 KiB (<32 KiB => 2 CTAs/CU = 8 Wave32 waves/CU), FP32 state S (zero long-context drift), 0 VGPR spills.
+__global__ void __launch_bounds__(128, 2)
+gated_delta_net_wy32_f16_128_cuda(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float *       __restrict__ dst,
+        float *       __restrict__ state,
+        int64_t       H,
+        int64_t       n_tokens,
+        int64_t       sq1,
+        int64_t       sq2,
+        int64_t       sq3,
+        int64_t       sv1,
+        int64_t       sv2,
+        int64_t       sv3,
+        int64_t       sb1,
+        int64_t       sb2,
+        int64_t       sb3,
+        const uint3   neqk1_magic,
+        const uint3   rq3_magic,
+        float         scale) {
+    constexpr int D = 128;
+    constexpr int C = 32;
+    constexpr int D2 = D / 2; // 64 half2 pairs
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const uint32_t col_blk  = blockIdx.z; // 0..7 (16 columns per CTA)
+
+    const int lane        = threadIdx.x; // 0..31
+    const int warp        = threadIdx.y; // 0..3
+    const int tid         = warp * 32 + lane; // 0..127
+    const int col_in_warp = lane >> 3;   // 0..3
+    const int lane_in_col = lane & 7;    // 0..7
+    const int col_local   = warp * 4 + col_in_warp; // 0..15
+    const int col         = col_blk * 16 + col_local;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_in_offset  = (sequence * H + h_idx) * D * D + col * D;
+    const int64_t state_out_offset = (sequence * H + h_idx) * D * D + col * D;
+    const float * s_in  = curr_state + state_in_offset;
+    float *       s_out = state + state_out_offset;
+    float *       o_out = dst + (sequence * n_tokens * H + h_idx) * D;
+
+    // FP32 state shard: 8 consecutive pairs (16 floats) per lane => matches half2 layout in LDS!
+    float2 s_shard[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = r * 16 + lane_in_col * 2;
+        s_shard[r] = make_float2(s_in[i], s_in[i + 1]);
+    }
+
+    // 30.5 KiB total LDS (< 32 KiB => 2 CTAs/CU on RDNA2):
+    // QW_h2 holds Q_h2 in Steps 1-3, then W_h2 in Steps 5-6 (zero extra 8 KiB!).
+    __shared__ uint32_t K_h2[C][D2];
+    __shared__ uint32_t QW_h2[C][D2];
+    __shared__ float    M_sh[C][C];
+    __shared__ float    QK_sh[C][C];
+    __shared__ float    V_sh[C][16];
+    __shared__ float    D_sh[C][16];
+    __shared__ float    QS_sh[C][16];
+    __shared__ float    G_sh[C];
+    __shared__ float    B_sh[C];
+    __shared__ float    ExpG_sh[C];
+    __shared__ float    BExpG_sh[C];
+
+    const float * q_base = q    + iq3 * sq3 + iq1 * sq1;
+    const float * k_base = k    + iq3 * sq3 + iq1 * sq1;
+    const float * v_base = v    + sequence * sv3 + h_idx * sv1;
+    const float * g_base = g    + sequence * sb3 + h_idx * sb1;
+    const float * b_base = beta + sequence * sb3 + h_idx * sb1;
+
+    const int t_hi  = tid >> 6; // 0 or 1
+    const int p_col = tid & 63; // 0..63
+
+    for (int64_t c0 = 0; c0 < n_tokens; c0 += C) {
+        const int clen = (n_tokens - c0 < C) ? (int)(n_tokens - c0) : C;
+
+        // 1. Load K, Q (packed half2), V, G, beta
+        for (int t = t_hi; t < clen; t += 2) {
+            const int64_t tt = c0 + t;
+            const float * kt = k_base + tt * sq2 + p_col * 2;
+            const float * qt = q_base + tt * sq2 + p_col * 2;
+            K_h2[t][p_col]  = gdn_pack_h2(kt[0], kt[1]);
+            QW_h2[t][p_col] = gdn_pack_h2(qt[0], qt[1]);
+        }
+        if (lane_in_col == 0) {
+            for (int t = 0; t < clen; ++t) {
+                V_sh[t][col_local] = v_base[(c0 + t) * sv2 + col];
+            }
+        }
+        if (tid < clen) {
+            G_sh[tid] = g_base[(c0 + tid) * sb2];
+            B_sh[tid] = b_base[(c0 + tid) * sb2];
+        }
+        __syncthreads();
+
+        // 2. Warp-0 inclusive prefix sum of G_sh[0..clen-1]
+        if (warp == 0) {
+            float g_val = (lane < clen) ? G_sh[lane] : 0.0f;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+#ifdef GGML_USE_HIP
+                float up = __shfl_up(g_val, off, 32);
+#else
+                float up = __shfl_up_sync(0xFFFFFFFFu, g_val, off);
+#endif
+                if (lane >= off) g_val += up;
+            }
+            if (lane < clen) {
+                G_sh[lane] = g_val;
+                const float eg = expf(g_val);
+                ExpG_sh[lane]  = eg;
+                BExpG_sh[lane] = B_sh[lane] * eg;
+            }
+        }
+        __syncthreads();
+
+        // Pack state shard to half2 ONCE per chunk for v_dot2_f32_f16
+        uint32_t s_h2[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_h2[r] = gdn_pack_h2(s_shard[r].x, s_shard[r].y);
+        }
+
+        // 3a. Compute QS = Q @ S while QW_h2 holds Q_h2
+        for (int t = 0; t < clen; ++t) {
+            float qs_part = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                qs_part = gdn_fdot2(s_h2[r], QW_h2[t][r * 8 + lane_in_col], qs_part);
+            }
+            const float qs = warp_reduce_sum<8, true>(qs_part);
+            if (lane_in_col == 0) {
+                QS_sh[t][col_local] = qs;
+            }
+        }
+
+        // 3b. Compute M_sh = I + L and causal QK_sh using v_dot2_f32_f16
+        for (int idx = tid; idx < C * C; idx += 128) {
+            const int t = idx >> 5;
+            const int j = idx & 31;
+            if (t < clen && j < clen) {
+                if (j < t) {
+                    float kk = 0.0f;
+                    float qk = 0.0f;
+#pragma unroll 4
+                    for (int p = 0; p < D2; ++p) {
+                        const uint32_t kj = K_h2[j][p];
+                        kk = gdn_fdot2(K_h2[t][p], kj, kk);
+                        qk = gdn_fdot2(QW_h2[t][p], kj, qk);
+                    }
+                    const float g_diff = expf(G_sh[t] - G_sh[j]);
+                    M_sh[t][j]  = B_sh[t] * g_diff * kk;
+                    QK_sh[t][j] = g_diff * qk;
+                } else if (j == t) {
+                    float qk = 0.0f;
+#pragma unroll 4
+                    for (int p = 0; p < D2; ++p) {
+                        qk = gdn_fdot2(QW_h2[t][p], K_h2[t][p], qk);
+                    }
+                    M_sh[t][j]  = 1.0f;
+                    QK_sh[t][j] = qk;
+                } else {
+                    M_sh[t][j]  = 0.0f;
+                    QK_sh[t][j] = 0.0f;
+                }
+            } else {
+                M_sh[t][j]  = (t == j) ? 1.0f : 0.0f;
+                QK_sh[t][j] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 4. Invert 32x32 unit lower-triangular M_sh via 16x16 Schur complement (4 barriers total!)
+        // Warp 0 inverts A = M[0..15][0..15] in registers; Warp 1 simultaneously inverts B = M[16..31][16..31].
+        if ((warp == 0 || (warp == 1 && clen > 16)) && lane < 16) {
+            const int base = warp * 16;
+            const int mlen = (warp == 0) ? ((clen < 16) ? clen : 16) : (clen - 16);
+            const int c = lane;
+            float inv[16];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) inv[r] = (r == c) ? 1.0f : 0.0f;
+            for (int r = c + 1; r < mlen; ++r) {
+                float acc = 0.0f;
+                for (int m = c; m < r; ++m) {
+                    acc = fmaf(-M_sh[base + r][base + m], inv[m], acc);
+                }
+                inv[r] = acc;
+            }
+            for (int r = c + 1; r < mlen; ++r) {
+                M_sh[base + r][base + c] = inv[r];
+            }
+        }
+        __syncthreads();
+
+        if (clen > 16) {
+            const int blen = clen - 16;
+            // T = C @ A^{-1} (blen x 16), 2 elements per thread
+            float t_val[2];
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int p = tid + pass * 128;
+                const int r = p >> 4;
+                const int c = p & 15;
+                float acc = 0.0f;
+                if (r < blen) {
+                    for (int m = c; m < 16; ++m) {
+                        acc = fmaf(M_sh[16 + r][m], M_sh[m][c], acc);
+                    }
+                }
+                t_val[pass] = acc;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int p = tid + pass * 128;
+                const int r = p >> 4;
+                const int c = p & 15;
+                if (r < blen) M_sh[16 + r][c] = t_val[pass];
+            }
+            __syncthreads();
+
+            // M_bottom_left = -B^{-1} @ T
+            float u_val[2];
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int p = tid + pass * 128;
+                const int r = p >> 4;
+                const int c = p & 15;
+                float acc = 0.0f;
+                if (r < blen) {
+                    for (int m = 0; m <= r; ++m) {
+                        acc = fmaf(-M_sh[16 + r][16 + m], M_sh[16 + m][c], acc);
+                    }
+                }
+                u_val[pass] = acc;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int p = tid + pass * 128;
+                const int r = p >> 4;
+                const int c = p & 15;
+                if (r < blen) M_sh[16 + r][c] = u_val[pass];
+            }
+            __syncthreads();
+        }
+
+        // 5. Compute W_h2[t][p_col] in-place inside QW_h2[t][p_col]
+        for (int t = t_hi; t < clen; t += 2) {
+            float w0 = 0.0f, w1 = 0.0f;
+            for (int j = 0; j <= t; ++j) {
+                const float coeff = M_sh[t][j] * BExpG_sh[j];
+                const float2 kf = gdn_unpack_h2(K_h2[j][p_col]);
+                w0 = fmaf(coeff, kf.x, w0);
+                w1 = fmaf(coeff, kf.y, w1);
+            }
+            QW_h2[t][p_col] = gdn_pack_h2(w0, w1);
+        }
+        __syncthreads();
+
+        // 6. Compute WS = W @ S (v_dot2_f32_f16) and D_sh = U - WS
+        for (int t = 0; t < clen; ++t) {
+            float ws_part = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                ws_part = gdn_fdot2(s_h2[r], QW_h2[t][r * 8 + lane_in_col], ws_part);
+            }
+            const float ws = warp_reduce_sum<8, true>(ws_part);
+            if (lane_in_col == 0) {
+                float u_val = 0.0f;
+                for (int j = 0; j <= t; ++j) {
+                    u_val = fmaf(M_sh[t][j] * B_sh[j], V_sh[j][col_local], u_val);
+                }
+                D_sh[t][col_local] = u_val - ws;
+            }
+        }
+        __syncthreads();
+
+        // 7. Write outputs O and scale D_sh for state update
+        const float g_end   = G_sh[clen - 1];
+        const float g_decay = expf(g_end);
+        if (lane_in_col == 0) {
+            for (int t = 0; t < clen; ++t) {
+                float acc = ExpG_sh[t] * QS_sh[t][col_local];
+                for (int j = 0; j <= t; ++j) {
+                    acc = fmaf(QK_sh[t][j], D_sh[j][col_local], acc);
+                }
+                o_out[(c0 + t) * H * D + col] = acc * scale;
+            }
+            for (int j = 0; j < clen; ++j) {
+                D_sh[j][col_local] *= expf(g_end - G_sh[j]);
+            }
+        }
+        __syncthreads();
+
+        // 8. Update FP32 state S = g_decay * S + K^T @ Delta
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float a0 = g_decay * s_shard[r].x;
+            float a1 = g_decay * s_shard[r].y;
+            const int pidx = r * 8 + lane_in_col;
+            for (int j = 0; j < clen; ++j) {
+                const float2 kf = gdn_unpack_h2(K_h2[j][pidx]);
+                const float  dv = D_sh[j][col_local];
+                a0 = fmaf(kf.x, dv, a0);
+                a1 = fmaf(kf.y, dv, a1);
+            }
+            s_shard[r] = make_float2(a0, a1);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = r * 16 + lane_in_col * 2;
+        s_out[i]     = s_shard[r].x;
+        s_out[i + 1] = s_shard[r].y;
+    }
+}
+
 template <bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -800,12 +1163,23 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     if constexpr (!KDA && !keep_rs_t && !replay) {
-        if (!prologue && S_v == 128 && warp_size == 32 && n_tokens >= 16) {
-            static const bool wy_gdn_enabled = []() {
+        if (!prologue && S_v == 128 && warp_size == 32 && n_tokens >= 32) {
+            static const int wy_gdn_mode = []() {
                 const char * env = std::getenv("EMEANS_WY_GDN");
-                return (env && env[0] == '1');
+                if (!env || !env[0] || env[0] == '0') return 0;
+                return (env[0] == '2') ? 2 : 1; // 1 = Phase 2.2 packed-FP16 C=32, 2 = legacy FP32 C=16
             }();
-            if (wy_gdn_enabled) {
+            if (wy_gdn_mode == 1) {
+                dim3 wy_grid(H, n_seqs, 128 / 16);
+                dim3 wy_block(32, 4, 1);
+                const ggml_cuda_kernel_launch_params wy_params = ggml_cuda_kernel_launch_params(wy_grid, wy_block, 0, stream);
+                ggml_cuda_kernel_launch(gated_delta_net_wy32_f16_128_cuda, wy_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+                return;
+            }
+            if (wy_gdn_mode == 2) {
                 dim3 wy_grid(H, n_seqs, 128 / 16);
                 dim3 wy_block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params wy_params = ggml_cuda_kernel_launch_params(wy_grid, wy_block, 0, stream);

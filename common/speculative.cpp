@@ -2421,7 +2421,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // emit up to min(7, n_max) draft tokens at ~0 ms draft cost and skip the GPU MTP pass.
             if (dual_sa_enabled && dp.prompt != nullptr && dp.result != nullptr && !dp.prompt->empty()) {
                 dual_sa[seq_id].sync_prefix(*dp.prompt);
-                const int sa_max = std::min(7, (int) this->n_max);
+                // Phase 2.3: E-Means & RDNA2 tiled MMVQ now keep HIP graphs active up to n_tokens <= 16 (max_draft <= 15)
+                const int sa_max = std::min(15, (int) this->n_max);
                 llama_tokens sa_draft;
                 const int mlen = dual_sa[seq_id].query(*dp.prompt, dp.id_last, dual_sa_min_match, sa_max, sa_draft);
                 if (mlen >= dual_sa_min_match && (int) sa_draft.size() >= 2) {
