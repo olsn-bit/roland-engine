@@ -1359,6 +1359,11 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
 
     // find highest prio backend that supports the buffer type and the op
     for (int i = 0; i < sched->n_backends; i++) {
+        if (ggml_backend_buft_is_host(buffer->buft) &&
+            ggml_backend_dev_type(ggml_backend_get_device(sched->backends[i])) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+            (buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || (tensor->flags & GGML_TENSOR_FLAG_INPUT))) {
+            continue;
+        }
         if (ggml_backend_supports_buft(sched->backends[i], buffer->buft) &&
             ggml_backend_supports_op(sched->backends[i], op)) {
             return i;
@@ -1518,6 +1523,17 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
         }
         if (tensor_backend_id != -1) {
             buft = sched->bufts[tensor_backend_id];
+        }
+    }
+
+    // Never let a GPU backend directly alias mutable host compute/input buffers
+    // (GGML_TENSOR_FLAG_INPUT or unallocated CPU-split compute tensors in CUDA_Host/ROCm_Host):
+    // async multi-ubatch execution would let CPU set_inputs() overwrite live inputs before GPU finishes (#15034).
+    // Only pre-allocated immutable host WEIGHT buffers (e.g. ROCm_Host / ROCm_EmeansHost MoE experts) may be accessed directly.
+    if (buft != NULL && ggml_backend_buft_is_host(buft) &&
+        ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        if (buf == NULL || buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || (t->flags & GGML_TENSOR_FLAG_INPUT)) {
+            return false;
         }
     }
 

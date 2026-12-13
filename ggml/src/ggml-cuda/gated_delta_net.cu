@@ -3,6 +3,7 @@
 #include "ggml-cuda/common.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -1190,7 +1191,7 @@ static void launch_gated_delta_net(
                 return;
             }
         }
-        if (S_v == 128 && warp_size == 32 && n_tokens <= 4 &&
+        if (!prologue && S_v == 128 && warp_size == 32 && n_tokens <= 4 &&
             (((uintptr_t)q_d | (uintptr_t)k_d | (uintptr_t)s_d | (uintptr_t)state_d) & 15ULL) == 0 &&
             (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0) {
             constexpr int f4_warps = 4;

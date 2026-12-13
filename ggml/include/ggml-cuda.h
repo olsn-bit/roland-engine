@@ -33,6 +33,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 
+// dedicated GPU-mapped pinned host buffer for read-only E-Means streamed MoE expert weights
+// (kept distinct from ggml_backend_cuda_host_buffer_type so CPU graph input buffers are never zero-copied directly by GPU)
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_emeans_host_buffer_type(void);
+
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);

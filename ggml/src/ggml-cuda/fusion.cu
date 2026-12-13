@@ -580,6 +580,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
                                             ggml_is_contiguous(x) &&
                                             x->ne[0] == 128 && x->ne[1] == H && x->ne[2] == n_tokens && x->ne[3] == n_seqs);
                 if (x_is_gdn_out && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                    gate != gdn && gate != rms_n && gate != mul_w_n &&
                     gate->type == GGML_TYPE_F32 && mul_g_n->type == GGML_TYPE_F32 &&
                     gate->nb[0] == sizeof(float) && ggml_is_contiguous(w) && ggml_is_contiguous(mul_g_n) &&
                     ggml_is_vector(w) && w->ne[0] == 128 &&
@@ -1301,9 +1302,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             const ggml_tensor * dt = (x == add_n->src[0]) ? add_n->src[1] : add_n->src[0];
             const ggml_tensor * a  = (mul_n->src[0] == sp_n) ? mul_n->src[1] : mul_n->src[0];
             if (x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
+                a != add_n && a != sp_n &&
                 ggml_are_same_shape(x, mul_n) && ggml_is_contiguous_rows(x) &&
                 (x->ne[2] == 1 || x->nb[2] == x->nb[1] * (size_t) x->ne[1]) &&
-                (x->ne[3] == 1 || x->nb[3] == x->nb[2] * (size_t) x->ne[2]) &&
+                (x->ne[3] == 1 || x->nb[3] == x->nb[1] * (size_t) x->ne[1] * (size_t) x->ne[2]) &&
                 ggml_is_vector(dt) && dt->ne[0] == x->ne[0] && ggml_is_contiguous(dt) &&
                 ggml_is_vector(a)  && a->ne[0]  == x->ne[0] && ggml_is_contiguous(a)) {
                 int out_nodes[] = { node_idx + 2 };
@@ -1328,6 +1330,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             const ggml_tensor * w    = (mul_w_n->src[0] == rms_n) ? mul_w_n->src[1] : mul_w_n->src[0];
             const ggml_tensor * gate = sig_n->src[0];
             if (x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                gate != rms_n && gate != mul_w_n &&
                 gate->type == GGML_TYPE_F32 && mul_g_n->type == GGML_TYPE_F32 &&
                 x->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) &&
                 ggml_is_contiguous(w) && ggml_is_contiguous(mul_g_n) &&
@@ -3351,7 +3354,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_SSM_CONV && i + 7 < cgraph->n_nodes &&
         cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU) {
         ggml_tensor * silu = cgraph->nodes[i + 1];
+        const int64_t conv_nc = node->src[1] ? node->src[1]->ne[0] : 0;
+        const bool conv_nc_ok = (conv_nc == 2 || conv_nc == 3 || conv_nc == 4 || conv_nc == 5 ||
+                                 conv_nc == 7 || conv_nc == 9 || conv_nc == 15);
         if (node->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 && silu->src[0] == node &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[0]->nb[0] == sizeof(float) &&
+            node->src[0]->nb[1] == node->src[0]->ne[0] * sizeof(float) &&
+            node->src[1]->nb[0] == sizeof(float) && conv_nc_ok &&
             (node->src[0]->ne[1] % 128) == 0) {
             int real_idx[4] = { -1, -1, -1, -1 };
             int found = 0;
@@ -3555,6 +3564,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
             const bool ok =
                 gate_src && mul_other && add_other &&
+                mul_other != sig_n && add_other != sig_n && add_other != mul_n &&
                 gate_src->type == GGML_TYPE_F32 && mul_other->type == GGML_TYPE_F32 &&
                 add_other->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(gate_src) && ggml_is_contiguous(mul_other) &&

@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-emeans-hook.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1487,14 +1488,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 const char * e = getenv("EMEANS_STD_MOE_LRU");
                 return e && e[0] == '1';
             }();
-            static std::once_flag emeans_auto_once;
-            static double emeans_cache_ratio = 0.0;
-            std::call_once(emeans_auto_once, [&]() {
+            if (!emeans_cache_ratio_resolved && buft_dev != nullptr && !ggml_backend_buft_is_host(buft)) {
+                emeans_cache_ratio_resolved = true;
+                emeans_cache_ratio = 0.0;
                 const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
                 if (!env || !env[0]) env = "auto";
-                if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "OFF") == 0) return;
-                if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) {
-                    if (!buft_dev) return;
+                if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "OFF") == 0) {
+#ifdef _WIN32
+                    _putenv_s("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", "");
+#else
+                    unsetenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED");
+#endif
+                } else if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) {
                     size_t free_mem = 0, total_mem = 0;
                     ggml_backend_dev_memory(buft_dev, &free_mem, &total_mem);
                     // Optional lab test cap (MiB) to simulate smaller GPUs (e.g. EMEANS_VRAM_CAP_MIB=4500)
@@ -1549,23 +1554,28 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
                             (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0));
                         emeans_cache_ratio = 0.0;
-                        return;
-                    }
-                    const double avail_moe = (double)free_mem - (double)reserve - (double)dense_bytes;
-                    double r = (moe_bytes > 0) ? (avail_moe / (double)moe_bytes) : 0.25;
-                    if (r < 0.20) r = 0.20;
-                    if (r > 0.90) r = 0.90;
-                    emeans_cache_ratio = r;
-                    char buf[32];
-                    snprintf(buf, sizeof(buf), "%.3f", r);
 #ifdef _WIN32
-                    _putenv_s("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf);
+                        _putenv_s("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", "");
 #else
-                    setenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf, 1);
+                        unsetenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED");
 #endif
-                    LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f), free=%.0f MiB, reserve=%.0f MiB -> GPU-LRU ratio=%.3f\n",
-                        (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
-                        (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0), r);
+                    } else {
+                        const double avail_moe = (double)free_mem - (double)reserve - (double)dense_bytes;
+                        double r = (moe_bytes > 0) ? (avail_moe / (double)moe_bytes) : 0.25;
+                        if (r < 0.20) r = 0.20;
+                        if (r > 0.90) r = 0.90;
+                        emeans_cache_ratio = r;
+                        char buf[32];
+                        snprintf(buf, sizeof(buf), "%.3f", r);
+#ifdef _WIN32
+                        _putenv_s("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf);
+#else
+                        setenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf, 1);
+#endif
+                        LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f), free=%.0f MiB, reserve=%.0f MiB -> GPU-LRU ratio=%.3f\n",
+                            (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
+                            (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0), r);
+                    }
                 } else {
                     double v = atof(env);
                     if (v > 0.0 && v < 1.0) {
@@ -1574,7 +1584,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         emeans_cache_ratio = v;
                     }
                 }
-            });
+            }
             const bool is_t_moe_cacheable =
                 t_meta->ne[2] >= 16 &&
                 (ggml_is_emeans_type(t_meta->type)
@@ -1586,6 +1596,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 buft_dev != nullptr) {
                 auto * host_buft = ggml_backend_dev_host_buffer_type(buft_dev);
                 if (host_buft != nullptr) {
+                    const char * hname = ggml_backend_buft_name(host_buft);
+                    if (hname && (std::strstr(hname, "ROCm_Host") != nullptr || std::strstr(hname, "CUDA_Host") != nullptr) &&
+                        llama_emeans_api::get().get_emeans_host_buft != nullptr) {
+                        if (auto * em_buft = llama_emeans_api::get().get_emeans_host_buft()) {
+                            host_buft = em_buft;
+                        }
+                    }
                     buft = host_buft;
                 }
             }

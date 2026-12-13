@@ -3641,6 +3641,8 @@ bool ggml_cuda_std_moe_lru_prepare(
     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids,
     ggml_tensor * src0_out, ggml_tensor * ids_out)
 {
+    const char * std_opt = getenv("EMEANS_STD_MOE_LRU");
+    if (!std_opt || std_opt[0] != '1') return false;
     if (!src0 || !ids || !src0->data || !src0->buffer || ggml_is_emeans_type(src0->type) || src0->ne[2] < 16) return false;
     if (!ggml_backend_buft_is_host(ggml_backend_buffer_get_type(src0->buffer))) return false;
     const char * r = getenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED");

@@ -1785,8 +1785,18 @@ static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_
     GGML_UNUSED(buft);
 }
 
+static const char * ggml_backend_cuda_emeans_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return GGML_CUDA_NAME "_EmeansHost";
+
+    GGML_UNUSED(buft);
+}
+
 static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
+}
+
+static bool ggml_backend_buft_is_cuda_emeans_host(ggml_backend_buffer_type_t buft) {
+    return buft->iface.get_name == ggml_backend_cuda_emeans_host_buffer_type_name;
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -1858,6 +1868,25 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
     };
 
     return &ggml_backend_cuda_buffer_type_host;
+}
+
+ggml_backend_buffer_type_t ggml_backend_cuda_emeans_host_buffer_type() {
+    static struct ggml_backend_buffer_type ggml_backend_cuda_buffer_type_emeans_host = {
+        /* .iface    = */ {
+            /* .get_name            = */ ggml_backend_cuda_emeans_host_buffer_type_name,
+            /* .alloc_buffer        = */ ggml_backend_cuda_host_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
+            /* .get_max_size        = */ ggml_backend_cuda_host_buffer_type_get_max_size,
+            /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+        },
+        /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), 0),
+        /* .context  = */ nullptr,
+    };
+
+    return &ggml_backend_cuda_buffer_type_emeans_host;
 }
 
 //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
@@ -3777,7 +3806,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                               ((integrated
+#ifdef GGML_USE_HIP
+                                 || node->src[j]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS
+#endif
+                                ) && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
+                               ggml_backend_buft_is_cuda_emeans_host(node->src[j]->buffer->buft));
                     }
                 }
 #else
@@ -3789,7 +3823,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     std::string k = ggml_op_name(node->op);
                     if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
                         k += std::string(":") + ggml_type_name(node->src[0]->type);
-                        if (node->src[0]->buffer && ggml_backend_buft_is_cuda_host(node->src[0]->buffer->buft)) k += "(HOST)";
+                        if (node->src[0]->buffer && (ggml_backend_buft_is_cuda_host(node->src[0]->buffer->buft) || ggml_backend_buft_is_cuda_emeans_host(node->src[0]->buffer->buft))) k += "(HOST)";
                     } else if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]) {
                         k += std::string(":") + ggml_type_name(node->src[0]->type);
                     }
@@ -5170,19 +5204,22 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 }
 
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+#ifdef GGML_USE_HIP
+    // On HIP/ROCm, mapped NonCoherent pinned host weight buffers (ROCm_Host / ROCm_EmeansHost) enable
+    // zero-copy GPU prefill (~3.5x faster on offloaded standard GGUF MoE like UD-IQ4_XS);
+    // ggml_backend_sched_buffer_supported restricts direct GPU access strictly to immutable USAGE_WEIGHTS
+    // buffers so mutable CPU graph inputs are always copied & stream-synchronized (prevents #15034).
+    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
+        ggml_backend_buft_is_cuda_host(buft) ||
+        ggml_backend_buft_is_cuda_emeans_host(buft);
+#else
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    // E-Means GPU-LRU expert cache keeps its streamed experts in GPU-mapped pinned host RAM
-    static const bool emeans_host_cache = []() {
-        const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
-        if (!env || !env[0]) env = "auto";
-        if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "OFF") == 0) return false;
-        if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) return true;
-        double v = atof(env);
-        return v > 0.0 && v < 1.0;
-    }();
+    // On NVIDIA CUDA, keep upstream behavior for generic CUDA_Host and only advertise dedicated CUDA_EmeansHost.
     return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
-        ((integrated || emeans_host_cache) && ggml_backend_buft_is_cuda_host(buft));
+        (integrated && ggml_backend_buft_is_cuda_host(buft)) ||
+        ggml_backend_buft_is_cuda_emeans_host(buft);
+#endif
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
