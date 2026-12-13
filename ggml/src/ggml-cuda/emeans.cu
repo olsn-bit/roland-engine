@@ -2658,6 +2658,68 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
 
             if (n_tokens > 4) {
                 if (tr) tr->smart_active = false;
+                static const int sdma_min_tok = []() {
+                    const char * e = std::getenv("EMEANS_PREFILL_SDMA");
+                    if (!e || !e[0] || e[0] == '0') return 1000000000;
+                    const int v = std::atoi(e);
+                    return (v > 4) ? v : 64;
+                }();
+                const size_t total_slab_bytes = (size_t)c.total_exp_bytes() * (size_t)c.n_experts;
+                const bool can_sdma = (n_tokens >= sdma_min_tok) &&
+                                      (total_slab_bytes > 0) &&
+                                      (total_slab_bytes <= (192ULL << 20)) &&
+                                      (c.h_plane_cpu[0] != nullptr);
+                if (can_sdma) {
+                    // Zero-pollute SDMA prefill slab: 1x contiguous H2D copy via SDMA (~12-14 GB/s)
+                    // into ctx.pool() scratch VRAM, then 100% 315 GB/s VRAM GEMM (eliminates 4x+ PCIe re-reads!).
+                    size_t slab_total = 0;
+                    size_t plane_off[4] = {0, 0, 0, 0};
+                    size_t plane_sz[4]  = {0, 0, 0, 0};
+                    for (int p = 0; p < 4; ++p) {
+                        if (c.exp_bytes[p] > 0 && c.h_plane_cpu[p] != nullptr) {
+                            plane_off[p] = slab_total;
+                            plane_sz[p]  = (size_t)c.exp_bytes[p] * (size_t)c.n_experts;
+                            slab_total  += (plane_sz[p] + 255ULL) & ~255ULL;
+                        }
+                    }
+                    ggml_cuda_pool_alloc<uint8_t> d_slab(ctx.pool(), slab_total);
+                    EmPlanePack slab_pk;
+                    for (int p = 0; p < 4; ++p) {
+                        if (plane_sz[p] > 0) {
+                            uint8_t * dst_p = d_slab.get() + plane_off[p];
+                            slab_pk.p[p] = dst_p;
+                            (void)hipMemcpyAsync(dst_p, c.h_plane_cpu[p], plane_sz[p], hipMemcpyHostToDevice, stream);
+                        }
+                    }
+                    const int32_t * ids_ptr = (const int32_t *)ids->data;
+                    int64_t eff_ids_nb1 = ids_nb1;
+                    ggml_cuda_pool_alloc<int32_t> d_remapped;
+                    if (has_remap) {
+                        d_remapped.alloc(ctx.pool(), (size_t)n_tokens * n_used);
+                        em_remap_ids_kernel<<<(n_tokens * n_used + 255) / 256, 256, 0, stream>>>(
+                            ids_ptr, c.d_remap, d_remapped.get(), n_tokens, n_used, ids_nb1, n_orig, n_experts);
+                        ids_ptr = d_remapped.get(); eff_ids_nb1 = n_used;
+                    }
+                    const int P = n_tokens * n_used;
+                    const int max_tiles = (P + 15) / 16 + n_experts;
+                    const int grid_tiles = (P <= n_experts) ? P : max_tiles;
+                    ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
+                    ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
+                    ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
+                    em_moe_build_tiles_kernel<16><<<1, 256, 0, stream>>>(ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(), n_tokens, n_used, n_experts, eff_ids_nb1);
+                    em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
+                        em_gemm_lds_moe_kernel<ft.value, 16><<<dim3(gx, grid_tiles), 256, 0, stream>>>(
+                            slab_pk, d_pairs.get(), d_tiles.get(), d_nt.get(), x_h2, (float *)dst->data,
+                            N, K, ne11, is_w13, y_nb1, y_nb2, nullptr, EmPlanePack{});
+                    });
+                    if (do_prof) {
+                        (void)hipEventRecord(pp.ev[2], stream); (void)hipEventSynchronize(pp.ev[2]);
+                        float xc = 0, kr = 0;
+                        (void)hipEventElapsedTime(&xc, pp.ev[0], pp.ev[1]); (void)hipEventElapsedTime(&kr, pp.ev[1], pp.ev[2]);
+                        auto & zn = pp.z[p_phase][p_zone]; zn.calls++; zn.tokens += n_tokens; zn.xcast_ms += xc; zn.kern_ms += kr;
+                    }
+                    return true;
+                }
                 const int32_t * canon_e2s = (tr && tr->canon_t) ? tr->canon_t->cache->d_exp_to_slot : c.d_exp_to_slot;
                 launch_gpu_hybrid(canon_e2s, h_pk);
                 if (do_prof) {

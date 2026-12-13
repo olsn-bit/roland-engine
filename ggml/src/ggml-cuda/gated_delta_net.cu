@@ -803,7 +803,7 @@ static void launch_gated_delta_net(
         if (!prologue && S_v == 128 && warp_size == 32 && n_tokens >= 16) {
             static const bool wy_gdn_enabled = []() {
                 const char * env = std::getenv("EMEANS_WY_GDN");
-                return !(env && env[0] == '0');
+                return (env && env[0] == '1');
             }();
             if (wy_gdn_enabled) {
                 dim3 wy_grid(H, n_seqs, 128 / 16);
