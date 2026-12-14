@@ -438,7 +438,7 @@ jobs:
             * **Faster burst and daily generation:** Code and structured bursts jumped up to 66% (61.7 to 102.5 t/s) and daily generation reached 71.2 t/s (73.5 t/s peak).
             * **Faster repeat turns:** Multi turn cached prompt startup dropped by 9.7% (362 ms down to 327 ms) with full BF16 KLD accuracy verified.
 
-            Standalone Roland binaries built on `llama.cpp` for Dense and MoE GGUF models, featuring Wave32 HIP MoE caching, RDNA 2 sparse Flash Attention, auto-probed `draft-solospec`, and native EMEANS HIP and CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required; standard GPU drivers only.
+            Standalone Roland binaries built on `llama.cpp` for Dense and MoE GGUF models, featuring Wave32 HIP MoE caching, RDNA 2 sparse Flash Attention, auto probed `draft-solospec`, and native EMEANS HIP and CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required; standard GPU drivers only.
 
             ### Downloads
             * **Windows AMD (ROCm / HIP, RDNA 2 to 4 and Strix Halo):** `roland-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*

@@ -4,7 +4,7 @@
 .EXAMPLE
     .\roland.ps1 -Model .\model.gguf
 .EXAMPLE
-    .\roland.ps1 -Preset moe-cache -Model .\model-moe.gguf -MoeCacheMiB 7500
+    .\roland.ps1 -Preset moe-cache -Model .\model-moe.gguf -MoeCacheMiB 7000
 .EXAMPLE
     .\roland.ps1 -Preset emsmp -Model .\model-emeans.gguf
 #>
@@ -16,7 +16,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Model,
 
-    [int]$MoeCacheMiB = 7500,
+    [int]$MoeCacheMiB = 7000,
 
     [int]$Port = 8080,
 
@@ -52,7 +52,6 @@ if (-not $serverExe) {
 $presetArgs = switch ($Preset) {
     'auto' {
         @(
-            '-ngl', '99',
             '-fa', 'on',
             '-ctk', 'q8_0',
             '-ctv', 'q8_0',
@@ -66,7 +65,7 @@ $presetArgs = switch ($Preset) {
             '-lm', 'none',
             '-ot', '\.ffn_.*_exps\.=CPU',
             '--moe-cache-mib', "$MoeCacheMiB",
-            '-fit', 'off',
+            '--fit', 'off',
             '-fa', 'on',
             '-ctk', 'q8_0',
             '-ctv', 'q8_0',
