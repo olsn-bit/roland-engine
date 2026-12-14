@@ -1,3 +1,4 @@
+#include "speculative.h"
 #include "speculative-solospec.h"
 #include "llama.h"
 
@@ -127,13 +128,20 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return best;
 }
 
-static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen) {
+static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen, const std::string & lora_path = "") {
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0; // deterministic CPU parity check (no GPU interference)
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
     CHECK(model != nullptr, "failed to load GGUF model");
+
+    llama_adapter_lora * lora = nullptr;
+    if (!lora_path.empty()) {
+        lora = llama_adapter_lora_init(model, lora_path.c_str());
+        CHECK(lora != nullptr, "failed to load SoloSpec GGUF LoRA");
+        std::printf("[INFO] Loaded SoloSpec LoRA: %s\n", lora_path.c_str());
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
@@ -208,6 +216,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
     // 2. Two-Pass SoloSpec (Pass 1 bidirectional draft on scratch seq 1 -> rollback -> Pass 2 causal verify on seq 0)
     std::vector<llama_token> spec_out;
     int32_t rounds = 0;
+    int32_t total_accepted = 0;
     {
         llama_context * ctx = make_ctx();
         llama_memory_t mem = llama_get_memory(ctx);
@@ -228,12 +237,12 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         spec_out.push_back(pending);
 
         llama_pos pos = n_prompt;
-        const int32_t width = 6;
+        const int32_t width = lora ? 16 : 6;
         while ((int32_t) spec_out.size() < n_gen) {
             rounds++;
             std::vector<llama_token> proposal;
             bool ok = solospec_draft_block(
-                    ctx, /*lora=*/nullptr, 1.0f, /*seq_id=*/0, /*scratch_seq=*/1,
+                    ctx, lora, 1.0f, /*seq_id=*/0, /*scratch_seq=*/1,
                     pos, pending, mask_id, width, proposal);
             CHECK(ok && (int32_t) proposal.size() == width - 1, "solospec_draft_block failed");
 
@@ -296,6 +305,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
             for (int32_t i = 0; i < accepted && (int32_t) spec_out.size() < n_gen; ++i) {
                 spec_out.push_back(proposal[(size_t) i]);
             }
+            total_accepted += accepted;
             if ((int32_t) spec_out.size() < n_gen) {
                 spec_out.push_back(bonus);
             }
@@ -314,18 +324,37 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
             std::exit(1);
         }
     }
-    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT across %d two-pass rounds (zero KV/state drift!)\n",
-            spec_out.size(), ar_out.size(), rounds);
+    const double mean_commit = rounds > 0 ? (double) (total_accepted + rounds) / rounds : 0.0;
+    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT across %d two-pass rounds (mean_commit=%.2f tok/round, accepted=%d)\n",
+            spec_out.size(), ar_out.size(), rounds, mean_commit, total_accepted);
 
+    if (lora) {
+        llama_adapter_lora_free(lora);
+    }
     llama_model_free(model);
     llama_backend_free();
 }
 
+static void test_speculative_api_registration() {
+    CHECK(common_speculative_type_from_name("draft-solospec") == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC,
+            "draft-solospec name lookup failed");
+    CHECK(common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC) == "draft-solospec",
+            "draft-solospec to_str failed");
+    common_params_speculative sp;
+    sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC };
+    sp.draft.n_max = 16;
+    CHECK(common_speculative_n_max(&sp) == 16, "draft-solospec n_max mismatch");
+    CHECK(sp.need_n_rs_seq() == 16u, "draft-solospec must request recurrent-state sequences");
+    std::printf("[PASS] test_speculative_api_registration: draft-solospec wired (n_max=16, rs_seq=16)\n");
+}
+
 int main(int argc, char ** argv) {
+    test_speculative_api_registration();
     test_litetree_parity();
     test_soft_carry_parity();
     if (argc >= 2) {
-        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16);
+        std::string lora_path = argc >= 4 ? argv[3] : "";
+        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16, lora_path);
     }
     return 0;
 }

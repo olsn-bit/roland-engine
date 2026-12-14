@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-solospec.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -78,6 +79,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-solospec", COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -2694,6 +2696,91 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+// Two-pass LoRA diffusion self-speculative drafter (NVlabs/SoloSpec compatible)
+struct common_speculative_impl_draft_solospec : public common_speculative_impl {
+    common_params_speculative_draft params;
+    llama_adapter_lora * lora = nullptr;
+    llama_token mask_id = LLAMA_TOKEN_NULL;
+
+    common_speculative_impl_draft_solospec(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, n_seq, std::max(1, params.draft.n_max))
+        , params(params.draft)
+    {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        GGML_ASSERT(ctx_tgt && "draft-solospec requires ctx_tgt to be set");
+        llama_model * model_tgt = const_cast<llama_model *>(llama_get_model(ctx_tgt));
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+
+        if (!this->params.solospec_lora_path.empty()) {
+            lora = llama_adapter_lora_init(model_tgt, this->params.solospec_lora_path.c_str());
+            if (!lora) {
+                LOG_ERR("%s: failed to load SoloSpec LoRA adapter '%s'\n",
+                        __func__, this->params.solospec_lora_path.c_str());
+            } else {
+                LOG_INF("%s: loaded SoloSpec LoRA '%s' (scale=%.2f)\n",
+                        __func__, this->params.solospec_lora_path.c_str(), this->params.solospec_lora_scale);
+            }
+        }
+
+        mask_id = this->params.solospec_mask_id;
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_fim_pad(vocab);
+        }
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_pad(vocab);
+        }
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_eos(vocab);
+        }
+        LOG_INF("%s: adding speculative implementation 'draft-solospec' (n_max=%d, mask_id=%d)\n",
+                __func__, this->n_max, (int) mask_id);
+    }
+
+    ~common_speculative_impl_draft_solospec() override {
+        if (lora) {
+            llama_adapter_lora_free(lora);
+            lora = nullptr;
+        }
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {}
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(std::vector<common_speculative_draft_params> & dparams) override {
+        auto * ctx_tgt = params.ctx_tgt;
+        if (!ctx_tgt) {
+            return;
+        }
+        const llama_seq_id max_seq = (llama_seq_id) llama_n_seq_max(ctx_tgt);
+        if (max_seq < 2) {
+            return; // need at least 1 scratch sequence for isolated Pass 1 draft
+        }
+        const llama_seq_id scratch_seq = max_seq - 1;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.result || seq_id == scratch_seq) {
+                continue;
+            }
+            int32_t n_draft = (dp.n_max >= 0) ? std::min(n_max, dp.n_max) : n_max;
+            if (n_draft < 1) {
+                continue;
+            }
+            std::vector<llama_token> proposal;
+            if (solospec_draft_block(
+                    ctx_tgt, lora, params.solospec_lora_scale, seq_id, scratch_seq,
+                    dp.pos0, dp.id_last, mask_id, n_draft + 1, proposal)) {
+                *dp.result = std::move(proposal);
+                dp.drafting = false;
+            }
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {}
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -3182,6 +3269,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: return "draft-solospec";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3273,6 +3361,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -3578,7 +3667,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3595,6 +3684,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, params.draft.ctx_tgt != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3613,6 +3703,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_solospec>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:

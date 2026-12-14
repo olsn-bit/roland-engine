@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
+    COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, // SoloSpec two-pass LoRA diffusion self-drafting
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -376,6 +377,10 @@ struct common_params_speculative_draft {
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+
+    std::string solospec_lora_path;                  // GGUF LoRA adapter for SoloSpec Pass 1 drafting
+    float       solospec_lora_scale = 1.0f;          // LoRA scale during Pass 1 (Pass 2 always uses 0.0)
+    llama_token solospec_mask_id = LLAMA_TOKEN_NULL; // optional mask token override (default: fim_pad/pad/eos)
 };
 
 struct common_params_speculative_ngram_mod {
@@ -426,8 +431,9 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
         });
 
         return needs_rs_seq ? draft.n_max : 0u;
