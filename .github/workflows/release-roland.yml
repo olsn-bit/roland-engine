@@ -431,14 +431,14 @@ jobs:
           body: |
             ### What's New in Roland ${{ steps.tag.outputs.name }}
 
-            Major speed upgrade for AMD RDNA 2 GPUs and standard MoE GGUF models with zero quality loss. Runtime verified on Qwen4 35B A3B using an AMD RX 6700 XT 12 GB (NVIDIA CUDA builds are compiled in CI and community testing is welcome).
+            Universal local LLM inference engine (Dense and MoE models, any GPU VRAM tier) built on `llama.cpp` with zero quality loss. Reference benchmarks verified on an AMD RX 6700 XT 12 GB (NVIDIA CUDA builds are compiled in CI and community testing is welcome).
 
             * **3x faster standard GGUF models:** Standard Qwen4 35B A3B `UD-IQ4_XS` generation jumped 199% (20.0 to 59.9 t/s base, or 67.0 t/s median and 69.7 t/s peak with `draft-mtp`) and 8K prompt processing hit 1,073 t/s, running 67% faster than Avalon.
             * **Nearly 4x faster 32K long context:** 32K prompt processing jumped from 230.8 to 894.4 t/s (3.9x) and 32K generation improved by 21.5% (43.7 to 53.1 t/s).
             * **Faster burst and daily generation:** Code and structured bursts jumped up to 66% (61.7 to 102.5 t/s) and daily generation reached 71.2 t/s (73.5 t/s peak).
             * **Faster repeat turns:** Multi turn cached prompt startup dropped by 9.7% (362 ms down to 327 ms) with full BF16 KLD accuracy verified.
 
-            Standalone Roland binaries built on `llama.cpp` with Wave32 HIP MoE caching, RDNA 2 sparse Flash Attention, and native EMEANS HIP and CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required; standard GPU drivers only. Runtime verified on AMD RDNA 2 (`RX 6700 XT 12 GB`); NVIDIA CUDA builds are compiled in CI.
+            Standalone Roland binaries built on `llama.cpp` for Dense and MoE GGUF models, featuring Wave32 HIP MoE caching, RDNA 2 sparse Flash Attention, auto-probed `draft-solospec`, and native EMEANS HIP and CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required; standard GPU drivers only.
 
             ### Downloads
             * **Windows AMD (ROCm / HIP, RDNA 2 to 4 and Strix Halo):** `roland-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
@@ -446,12 +446,12 @@ jobs:
             * **Linux AMD (Ubuntu ROCm / HIP):** `roland-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz`
             * **Linux NVIDIA (Ubuntu CUDA 12.8, compiled in CI):** `roland-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz`
 
-            ### Supported Models (Hugging Face)
+            ### Featured EMEANS Models (Hugging Face)
             * [**`olnnn/Qwen4-35B-A3B-EMEANS`**](https://huggingface.co/olnnn/Qwen4-35B-A3B-EMEANS)
             * [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS)
 
             ### Quick Start
-            1. Download and unzip the archive for your GPU, plus any `.gguf` model from **Supported Models** above or any standard MoE GGUF.
+            1. Download and unzip the archive for your GPU, plus any standard Dense or MoE `.gguf` model (or an EMEANS model above).
             2. Start `llama-server` *(use `.\bin\llama-server.exe` on Windows ROCm, `./llama-server` on Linux)*, or use `roland.ps1` from the repository:
                ```powershell
                .\llama-server.exe -m <model>.gguf -c 32768 -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q8_0 --fit off --jinja --port 8080

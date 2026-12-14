@@ -381,6 +381,8 @@ struct common_params_speculative_draft {
     std::string solospec_lora_path;                  // GGUF LoRA adapter for SoloSpec Pass 1 drafting
     float       solospec_lora_scale = 1.0f;          // LoRA scale during Pass 1 (Pass 2 always uses 0.0)
     llama_token solospec_mask_id = LLAMA_TOKEN_NULL; // optional mask token override (default: fim_pad/pad/eos)
+    bool        solospec_force = false;              // bypass Auto Rules 1 & 2 hardware probe
+    float       solospec_max_ratio = 2.5f;           // Auto Rule 2 cutoff: enable when tw/t1 <= max_ratio
 };
 
 struct common_params_speculative_ngram_mod {

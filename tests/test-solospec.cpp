@@ -253,6 +253,15 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
 
         llama_pos pos = n_prompt;
         llama_seq_id active_seq = 0;
+
+        // Live Auto Rules 1 & 2 self-probe on the real loaded model & GPU (must leave seq 0 untouched!)
+        {
+            const solospec_auto_decision d = solospec_auto_probe(
+                    ctx, lora, active_seq, /*scratch_seq=*/1, pos, pending, std::min(width, 16), 2.5);
+            std::printf("[INFO] solospec_auto_probe: enabled=%d eligible=%d probe_ran=%d | %s\n",
+                    d.enabled ? 1 : 0, d.eligible ? 1 : 0, d.probe_ran ? 1 : 0, d.reason.c_str());
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
         while ((int32_t) spec_out.size() < n_gen) {
             rounds++;
@@ -422,8 +431,33 @@ static void test_speculative_api_registration() {
     std::printf("[PASS] test_speculative_api_registration: draft-solospec wired (n_max=16, rs_seq=16)\n");
 }
 
+static void test_auto_rules_unit() {
+    // Rule 1: missing LoRA -> disabled
+    auto d1 = solospec_auto_evaluate(/*has_lora=*/false, /*has_mtp=*/false, /*has_scratch=*/true, 10.0, 12.0, 2.5);
+    CHECK(!d1.enabled && !d1.eligible && !d1.probe_ran, "Rule 1 must reject missing LoRA");
+
+    // Rule 1: model has native MTP/NextN head -> disabled (prefer MTP/LAD)
+    auto d2 = solospec_auto_evaluate(/*has_lora=*/true, /*has_mtp=*/true, /*has_scratch=*/true, 10.0, 12.0, 2.5);
+    CHECK(!d2.enabled && !d2.eligible && !d2.probe_ran, "Rule 1 must defer to native MTP head");
+
+    // Rule 1: missing scratch sequence -> disabled
+    auto d3 = solospec_auto_evaluate(/*has_lora=*/true, /*has_mtp=*/false, /*has_scratch=*/false, 10.0, 12.0, 2.5);
+    CHECK(!d3.enabled && !d3.eligible && !d3.probe_ran, "Rule 1 must require scratch seq");
+
+    // Rule 2: high-TFLOPS GPU (tw/t1 = 1.30 <= 2.50) -> auto-enabled
+    auto d4 = solospec_auto_evaluate(/*has_lora=*/true, /*has_mtp=*/false, /*has_scratch=*/true, 10.0, 13.0, 2.5);
+    CHECK(d4.enabled && d4.eligible && d4.probe_ran && d4.ratio <= 2.5, "Rule 2 must auto-enable on fast compute GPU");
+
+    // Rule 2: compute-bound GPU (tw/t1 = 3.50 > 2.50) -> auto-disabled
+    auto d5 = solospec_auto_evaluate(/*has_lora=*/true, /*has_mtp=*/false, /*has_scratch=*/true, 33.5, 117.25, 2.5);
+    CHECK(!d5.enabled && d5.eligible && d5.probe_ran && d5.ratio > 2.5, "Rule 2 must auto-disable on compute-bound GPU");
+
+    std::printf("[PASS] test_auto_rules_unit: all 5 Rule 1 & Rule 2 decision paths verified\n");
+}
+
 int main(int argc, char ** argv) {
     test_speculative_api_registration();
+    test_auto_rules_unit();
     test_litetree_parity();
     test_soft_carry_parity();
     if (argc >= 2) {

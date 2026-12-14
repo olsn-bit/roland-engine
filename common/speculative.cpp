@@ -2701,6 +2701,8 @@ struct common_speculative_impl_draft_solospec : public common_speculative_impl {
     common_params_speculative_draft params;
     llama_adapter_lora * lora = nullptr;
     llama_token mask_id = LLAMA_TOKEN_NULL;
+    bool auto_probed = false;
+    bool auto_enabled = true;
 
     common_speculative_impl_draft_solospec(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, n_seq, std::max(1, params.draft.n_max))
@@ -2732,8 +2734,13 @@ struct common_speculative_impl_draft_solospec : public common_speculative_impl {
         if (mask_id == LLAMA_TOKEN_NULL) {
             mask_id = llama_vocab_eos(vocab);
         }
-        LOG_INF("%s: adding speculative implementation 'draft-solospec' (n_max=%d, mask_id=%d)\n",
-                __func__, this->n_max, (int) mask_id);
+        if (this->params.solospec_force) {
+            auto_probed  = true;
+            auto_enabled = true;
+        }
+        LOG_INF("%s: adding speculative implementation 'draft-solospec' (n_max=%d, mask_id=%d, mode=%s, max_ratio=%.2f)\n",
+                __func__, this->n_max, (int) mask_id,
+                this->params.solospec_force ? "forced" : "auto", this->params.solospec_max_ratio);
     }
 
     ~common_speculative_impl_draft_solospec() override {
@@ -2751,7 +2758,7 @@ struct common_speculative_impl_draft_solospec : public common_speculative_impl {
 
     void draft(std::vector<common_speculative_draft_params> & dparams) override {
         auto * ctx_tgt = params.ctx_tgt;
-        if (!ctx_tgt) {
+        if (!ctx_tgt || !auto_enabled) {
             return;
         }
         const llama_seq_id max_seq = (llama_seq_id) llama_n_seq_max(ctx_tgt);
@@ -2767,6 +2774,17 @@ struct common_speculative_impl_draft_solospec : public common_speculative_impl {
             int32_t n_draft = (dp.n_max >= 0) ? std::min(n_max, dp.n_max) : n_max;
             if (n_draft < 1) {
                 continue;
+            }
+            if (!auto_probed) {
+                const solospec_auto_decision d = solospec_auto_probe(
+                        ctx_tgt, lora, seq_id, scratch_seq, dp.pos0, dp.id_last,
+                        std::min(n_draft + 1, 16), (double) params.solospec_max_ratio);
+                auto_probed  = true;
+                auto_enabled = d.enabled;
+                LOG_INF("%s: [solospec-auto] %s\n", __func__, d.reason.c_str());
+                if (!auto_enabled) {
+                    return;
+                }
             }
             std::vector<llama_token> proposal;
             if (solospec_draft_block(

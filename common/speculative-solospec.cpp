@@ -1,7 +1,9 @@
 #include "speculative-solospec.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <numeric>
 
@@ -392,4 +394,134 @@ bool solospec_draft_branches(
     }
 
     return !out_branches.empty();
+}
+
+solospec_auto_decision solospec_auto_evaluate(
+        bool   has_lora,
+        bool   has_mtp_head,
+        bool   has_scratch_seq,
+        double t1_ms,
+        double tw_ms,
+        double max_ratio) {
+    solospec_auto_decision d;
+    d.max_ratio = max_ratio;
+    d.t1_ms     = t1_ms;
+    d.tw_ms     = tw_ms;
+
+    // Rule 1: Model & setup eligibility (hardware-agnostic)
+    if (!has_lora) {
+        d.reason = "Rule 1: no SoloSpec LoRA loaded (staying on AR/MTP)";
+        return d;
+    }
+    if (has_mtp_head) {
+        d.reason = "Rule 1: model has native MTP/NextN head (preferring MTP/LAD over 2-pass SoloSpec)";
+        return d;
+    }
+    if (!has_scratch_seq) {
+        d.reason = "Rule 1: context lacks scratch sequence (need n_seq_max >= 2)";
+        return d;
+    }
+    d.eligible = true;
+
+    // Rule 2: Live GPU compute-ratio roofline check (tw / t1 <= max_ratio)
+    if (t1_ms <= 0.0 || tw_ms <= 0.0) {
+        d.reason = "Rule 2: invalid probe timing measurement";
+        return d;
+    }
+    d.probe_ran = true;
+    d.ratio     = tw_ms / t1_ms;
+
+    char buf[160];
+    if (d.ratio <= max_ratio) {
+        d.enabled = true;
+        std::snprintf(buf, sizeof(buf),
+                "Rule 2 PASS: tw/t1=%.2fx <= %.2fx (t1=%.2fms, tw=%.2fms) -> SoloSpec auto-enabled",
+                d.ratio, max_ratio, t1_ms, tw_ms);
+    } else {
+        d.enabled = false;
+        std::snprintf(buf, sizeof(buf),
+                "Rule 2 SKIP: tw/t1=%.2fx > %.2fx (t1=%.2fms, tw=%.2fms) -> compute-bound GPU, staying on AR",
+                d.ratio, max_ratio, t1_ms, tw_ms);
+    }
+    d.reason = buf;
+    return d;
+}
+
+solospec_auto_decision solospec_auto_probe(
+        llama_context      * ctx,
+        llama_adapter_lora * lora,
+        llama_seq_id         seq_id,
+        llama_seq_id         scratch_seq,
+        llama_pos            pos0,
+        llama_token          probe_tok,
+        int32_t              width,
+        double               max_ratio) {
+    if (!ctx) {
+        return solospec_auto_evaluate(false, false, false, 0.0, 0.0, max_ratio);
+    }
+    const llama_model * model = llama_get_model(ctx);
+    const bool has_lora        = (lora != nullptr);
+    const bool has_mtp_head    = (model != nullptr && llama_model_n_layer_nextn(model) > 0);
+    const bool has_scratch_seq = (llama_n_seq_max(ctx) >= 2 && seq_id != scratch_seq);
+
+    // Fast-exit on Rule 1 before touching the GPU
+    if (!has_lora || has_mtp_head || !has_scratch_seq) {
+        return solospec_auto_evaluate(has_lora, has_mtp_head, has_scratch_seq, 0.0, 0.0, max_ratio);
+    }
+
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (!mem || width < 2) {
+        return solospec_auto_evaluate(has_lora, has_mtp_head, false, 0.0, 0.0, max_ratio);
+    }
+
+    // Copy seq_id -> scratch_seq ONCE before timing, then advance scratch_seq sequentially so
+    // seq_cp DMA traffic never inflates t1_ms or tw_ms on async GPU streams.
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+    if (pos0 > 0) {
+        llama_memory_seq_cp(mem, seq_id, scratch_seq, -1, -1);
+    }
+
+    llama_pos cur_pos = pos0;
+    auto time_batch = [&](int32_t n) -> double {
+        llama_batch b = llama_batch_init(n, 0, 1);
+        b.n_tokens = n;
+        for (int32_t i = 0; i < n; ++i) {
+            b.token[i]     = probe_tok;
+            b.pos[i]       = cur_pos + i;
+            b.n_seq_id[i]  = 1;
+            b.seq_id[i][0] = scratch_seq;
+            b.logits[i]    = (i == n - 1) ? 1 : 0;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int rc = llama_decode(ctx, b);
+        volatile float sink = 0.0f;
+        if (rc == 0) {
+            const float * lg = llama_get_logits_ith(ctx, n - 1);
+            if (lg) {
+                sink = lg[0];
+            }
+        }
+        (void) sink;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        llama_batch_free(b);
+        cur_pos += n;
+        return rc == 0 ? ms : -1.0;
+    };
+
+    // 1 warmup step (flushes seq_cp + avoids first-call kernel/graph alloc skew)
+    (void) time_batch(1);
+
+    // Measure t1 (average of 2 single-token steps) and tw (width-token batch)
+    const double t1_a = time_batch(1);
+    const double t1_b = time_batch(1);
+    const double tw   = time_batch(width);
+
+    // Always clean up scratch_seq so seq_id KV + recurrent state remain 100% untouched
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+
+    if (t1_a <= 0.0 || t1_b <= 0.0 || tw <= 0.0) {
+        return solospec_auto_evaluate(has_lora, has_mtp_head, has_scratch_seq, 0.0, 0.0, max_ratio);
+    }
+    const double t1 = 0.5 * (t1_a + t1_b);
+    return solospec_auto_evaluate(has_lora, has_mtp_head, has_scratch_seq, t1, tw, max_ratio);
 }

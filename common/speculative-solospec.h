@@ -7,6 +7,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -78,3 +79,36 @@ bool solospec_draft_branches(
         int32_t              width,
         int32_t              n_branches,
         std::vector<std::vector<llama_token>> & out_branches);
+
+// Result of the hardware-agnostic Auto Rules 1 & 2 check for SoloSpec.
+struct solospec_auto_decision {
+    bool        enabled   = false; // final decision: run SoloSpec or stay on AR/MTP
+    bool        eligible  = false; // Rule 1 passed (LoRA present, no MTP conflict, scratch seq available)
+    bool        probe_ran = false; // Rule 2 live timing probe executed
+    double      t1_ms     = 0.0;   // measured 1-token causal decode latency (ms)
+    double      tw_ms     = 0.0;   // measured width-token batch decode latency (ms)
+    double      ratio     = 0.0;   // tw_ms / t1_ms
+    double      max_ratio = 2.5;   // compute-ratio cutoff for auto-enable
+    std::string reason;
+};
+
+// Pure deterministic evaluator for Rule 1 + Rule 2 threshold (used by both live probe and unit tests).
+solospec_auto_decision solospec_auto_evaluate(
+        bool   has_lora,
+        bool   has_mtp_head,
+        bool   has_scratch_seq,
+        double t1_ms,
+        double tw_ms,
+        double max_ratio = 2.5);
+
+// Live Auto Rules 1 & 2 self-probe on the active context and GPU.
+// Runs purely on `scratch_seq` and removes `scratch_seq` before returning, leaving `seq_id` untouched.
+solospec_auto_decision solospec_auto_probe(
+        llama_context      * ctx,
+        llama_adapter_lora * lora,
+        llama_seq_id         seq_id,
+        llama_seq_id         scratch_seq,
+        llama_pos            pos0,
+        llama_token          probe_tok,
+        int32_t              width = 16,
+        double               max_ratio = 2.5);

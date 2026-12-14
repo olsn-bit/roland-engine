@@ -1,19 +1,22 @@
 <#
 .SYNOPSIS
-    Roland Engine 1-command launcher for llama-server.
+    Roland Engine 1-command launcher for llama-server (Dense & MoE, any GPU VRAM tier).
 .EXAMPLE
-    .\roland.ps1 -Preset standard -Model .\Qwen4-35B-A3B-UD-IQ4_XS.gguf
+    .\roland.ps1 -Model .\model.gguf
 .EXAMPLE
-    .\roland.ps1 -Preset emsmp -Model .\Qwen4-35B-A3B-EM-SMP.gguf
+    .\roland.ps1 -Preset moe-cache -Model .\model-moe.gguf -MoeCacheMiB 7500
+.EXAMPLE
+    .\roland.ps1 -Preset emsmp -Model .\model-emeans.gguf
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [ValidateSet('standard', 'emsmp')]
-    [string]$Preset,
+    [ValidateSet('auto', 'standard', 'moe-cache', 'emsmp')]
+    [string]$Preset = 'auto',
 
     [Parameter(Mandatory = $true)]
     [string]$Model,
+
+    [int]$MoeCacheMiB = 7500,
 
     [int]$Port = 8080,
 
@@ -47,11 +50,22 @@ if (-not $serverExe) {
 }
 
 $presetArgs = switch ($Preset) {
-    'standard' {
+    'auto' {
+        @(
+            '-ngl', '99',
+            '-fa', 'on',
+            '-ctk', 'q8_0',
+            '-ctv', 'q8_0',
+            '-np', '1',
+            '--fit', 'on',
+            '--jinja'
+        )
+    }
+    { $_ -in @('standard', 'moe-cache') } {
         @(
             '-lm', 'none',
             '-ot', '\.ffn_.*_exps\.=CPU',
-            '--moe-cache-mib', '7500',
+            '--moe-cache-mib', "$MoeCacheMiB",
             '-fit', 'off',
             '-fa', 'on',
             '-ctk', 'q8_0',

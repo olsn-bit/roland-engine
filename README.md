@@ -1,16 +1,17 @@
 # Roland (`roland-engine`)
 
-High-throughput local MoE inference engine built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp), engineered to push **35B-class Mixture-of-Experts models** (`Qwen4-35B-A3B`) toward the physical memory bandwidth and compute ceiling of a **12 GB consumer GPU** (AMD RX 6700 XT, `gfx1031`, Windows 11 + ROCm/TheRock) with **full BF16 KLD truth-oracle verification**.
+High-throughput local LLM inference engine built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for **both Dense and Mixture-of-Experts (MoE) models** across **any GPU VRAM tier** (AMD ROCm/HIP and NVIDIA CUDA), with automatic hardware-aware speculative decoding and **full BF16 KLD truth-oracle verification**.
 
-Works with **both**:
-1. **Standard Unsloth / GGUF MoE weights** (e.g., `UD-IQ4_XS`) via Wave32 HIP in-graph single-stream MoE expert caching (no re-quantizing required).
-2. **`EM-SMP` (`EMEANS`) weights** (`em1d_q3`–`q8`, `em2d_k8`–`k32`) with zero-VRAM `Dual-SA` + `LAD` speculative decoding. Existing 22 GB `EM-SMP` and `Inkling-2-Mini` GGUF files remain 100% compatible.
+Works with **any supported GGUF model**:
+1. **Standard GGUF models (Dense & MoE):** Full GPU offload when VRAM allows, or automatic Wave32 HIP in-graph single-stream MoE expert caching when a large MoE exceeds GPU VRAM (no re-quantizing required).
+2. **`EMEANS` weights (`EM-SMP`, `EM-Q4`, `EM-Q6`, `em1d_q3`–`q8`, `em2d_k8`–`k32`):** Native HIP and CUDA kernels with zero-VRAM `Dual-SA` + `LAD`/`MTP` speculative decoding.
+3. **Auto-probed `draft-solospec` (LoRA self-speculation):** Automatically runs a fast startup compute-ratio probe (`t_batch / t_1 <= 2.5`) so high-TFLOPS GPUs get multi-token self-speculation while lower-TFLOPS or host-offloaded setups stay on AR / MTP without slowdowns.
 
-> **Platform Status:** Runtime-verified on **AMD RX 6700 XT 12 GB (Windows 11, ROCm / HIP)**. Windows CUDA (12.4) and Linux CUDA (12.8) builds are **CI-compiled** (NVIDIA hardware testers welcome). All code is **MIT / Apache-2.0**.
+> **Platform Status:** Supports AMD ROCm/HIP (RDNA 2–4, Strix Halo, CDNA) and NVIDIA CUDA (12.4/12.8). Reference benchmarks below were runtime-verified on an **AMD RX 6700 XT 12 GB (Windows 11, ROCm/HIP)**; Windows & Linux CUDA builds are **CI-compiled**. All code is **MIT / Apache-2.0**.
 
 ---
 
-## Benchmarks — `Qwen4-35B-A3B` on RX 6700 XT 12 GB (Windows 11, P3 Clock `~315 GB/s`)
+## Reference Hardware Benchmarks — `Qwen4-35B-A3B` on AMD RX 6700 XT 12 GB (Windows 11, P3 Clock `~315 GB/s`)
 
 > Same GPU, same `P3` memory clock (`~315 GB/s` verified via `HIP DtoD`), `0` TDR / `LiveKernelEvent 1001` crashes.
 
@@ -38,17 +39,20 @@ Works with **both**:
 Binaries retain standard names (`llama-server`, `llama-cli`, `llama-bench`) for full ecosystem compatibility. Use the included `roland.ps1` (or `roland-server.bat`) wrapper from either a Windows ROCm (`.\bin\llama-server.exe`) or flat (`.\llama-server.exe`) layout:
 
 ```powershell
-# Standard MoE GGUF (highest precision: 0.1078 KLD, 59.9-69.7 t/s on 12 GB)
-.\roland.ps1 -Preset standard -Model .\Qwen4-35B-A3B-UD-IQ4_XS.gguf
+# Auto (default — works for any Dense or MoE GGUF on any GPU VRAM tier)
+.\roland.ps1 -Model .\model.gguf
 
-# EM-SMP (fastest decode: 71.2-102.5 t/s on 12 GB)
-.\roland.ps1 -Preset emsmp -Model .\Qwen4-35B-A3B-EM-SMP.gguf
+# Low-VRAM MoE expert-cache preset (when an MoE model exceeds GPU VRAM)
+.\roland.ps1 -Preset moe-cache -Model .\model-moe.gguf -MoeCacheMiB 7500
+
+# EMEANS preset (native EM-SMP / EM-Q4 / EM-Q6 full-GPU launch)
+.\roland.ps1 -Preset emsmp -Model .\model-emeans.gguf
 ```
 
 Or via batch wrapper:
 
 ```bat
-roland-server.bat -Preset standard -Model .\Qwen4-35B-A3B-UD-IQ4_XS.gguf
+roland-server.bat -Model .\model.gguf
 ```
 
 ---
