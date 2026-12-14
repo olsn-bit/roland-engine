@@ -62,3 +62,19 @@ bool solospec_draft_block(
         llama_token          mask_id,
         int32_t              width,
         std::vector<llama_token> & out_proposal);
+
+// Multi-branch LiteTree draft: runs Pass 1 ONCE on `scratch_seq` and produces up to `n_branches`
+// distinct candidate chains of length `width - 1` by forking top-2 alternatives at the highest-
+// uncertainty draft positions (ranked by exp(logit_2 - logit_1)).
+bool solospec_draft_branches(
+        llama_context      * ctx,
+        llama_adapter_lora * lora,
+        float                lora_scale,
+        llama_seq_id         seq_id,
+        llama_seq_id         scratch_seq,
+        llama_pos            pos0,
+        llama_token          pending_root,
+        llama_token          mask_id,
+        int32_t              width,
+        int32_t              n_branches,
+        std::vector<std::vector<llama_token>> & out_branches);

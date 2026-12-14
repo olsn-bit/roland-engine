@@ -129,7 +129,7 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return best;
 }
 
-static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen, const std::string & lora_path = "", int32_t ngl = 0, int32_t spec_width = 0) {
+static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen, const std::string & lora_path = "", int32_t ngl = 0, int32_t spec_width = 0, int32_t n_branches = 1) {
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
@@ -163,12 +163,13 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         mask_id = llama_vocab_eos(vocab);
     }
 
-    auto make_ctx = [&]() {
+    auto make_ctx = [&](uint32_t n_seq, uint32_t rs_seq) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx       = 512;
-        cparams.n_batch     = 128;
-        cparams.n_ubatch    = 128;
-        cparams.n_seq_max   = 2; // seq 0 = verified trunk, seq 1 = scratch draft
+        cparams.n_batch     = 256;
+        cparams.n_ubatch    = 256;
+        cparams.n_seq_max   = n_seq;
+        cparams.n_rs_seq    = rs_seq;
         cparams.n_threads   = 8;
         cparams.n_threads_batch = 8;
         llama_context * ctx = llama_init_from_model(model, cparams);
@@ -180,7 +181,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
     std::vector<llama_token> ar_out;
     double ar_ms = 0.0;
     {
-        llama_context * ctx = make_ctx();
+        llama_context * ctx = make_ctx(1, 0);
         llama_batch b = llama_batch_init(128, 0, 1);
         b.n_tokens = n_prompt;
         for (int32_t i = 0; i < n_prompt; ++i) {
@@ -217,15 +218,24 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         llama_free(ctx);
     }
 
-    // 2. Two-Pass SoloSpec (Pass 1 bidirectional draft on scratch seq 1 -> rollback -> Pass 2 causal verify on seq 0)
+    // 2. Two-Pass SoloSpec (Pass 1 bidirectional draft -> Pass 2 single-batch multi-branch LiteTree verify -> O(1) rollback)
     std::vector<llama_token> spec_out;
     int32_t rounds = 0;
     int32_t total_accepted = 0;
+    int32_t pass3_fallbacks = 0;
+    int32_t alt_branch_wins = 0;
     double spec_ms = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double rollback_ms = 0.0;
     {
-        llama_context * ctx = make_ctx();
+        const int32_t width = spec_width > 1 ? spec_width : (lora ? 16 : 6);
+        const int32_t max_b = n_branches > 1 ? n_branches : 1;
+        const uint32_t n_seq_ctx = (uint32_t) std::max(2, max_b);
+        llama_context * ctx = make_ctx(n_seq_ctx, (uint32_t) width);
         llama_memory_t mem = llama_get_memory(ctx);
-        llama_batch b = llama_batch_init(128, 0, 1);
+        const bool has_rs_rollback = llama_n_rs_seq(ctx) >= (uint32_t) width;
+        llama_batch b = llama_batch_init(std::max(128, max_b * width), 0, 1);
         b.n_tokens = n_prompt;
         for (int32_t i = 0; i < n_prompt; ++i) {
             b.token[i]     = prompt_toks[(size_t) i];
@@ -242,80 +252,134 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         spec_out.push_back(pending);
 
         llama_pos pos = n_prompt;
-        const int32_t width = spec_width > 1 ? spec_width : (lora ? 16 : 6);
+        llama_seq_id active_seq = 0;
         const auto t0 = std::chrono::steady_clock::now();
         while ((int32_t) spec_out.size() < n_gen) {
             rounds++;
-            std::vector<llama_token> proposal;
-            bool ok = solospec_draft_block(
-                    ctx, lora, 1.0f, /*seq_id=*/0, /*scratch_seq=*/1,
-                    pos, pending, mask_id, width, proposal);
-            CHECK(ok && (int32_t) proposal.size() == width - 1, "solospec_draft_block failed");
+            const llama_seq_id scratch_seq = (active_seq == 0) ? 1 : 0;
 
-            // Snapshot seq 0 -> seq 1 before Pass 2 so hybrid recurrent/GDN models can cleanly
-            // restore if any draft token is rejected (pure KV models rewind seq 0 in O(1)).
-            llama_memory_seq_rm(mem, 1, -1, -1);
-            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            const auto td0 = std::chrono::steady_clock::now();
+            std::vector<std::vector<llama_token>> branches;
+            bool ok = solospec_draft_branches(
+                    ctx, lora, 1.0f, active_seq, scratch_seq,
+                    pos, pending, mask_id, width, max_b, branches);
+            CHECK(ok && !branches.empty(), "solospec_draft_branches failed");
+            draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
-            // Pass 2: Causal verification of [pending, proposal...] on seq 0
-            b.n_tokens = width;
-            for (int32_t i = 0; i < width; ++i) {
-                b.token[i]     = (i == 0) ? pending : proposal[(size_t) (i - 1)];
-                b.pos[i]       = pos + i;
-                b.n_seq_id[i]  = 1;
-                b.seq_id[i][0] = 0;
-                b.logits[i]    = 1;
+            const int32_t n_b = (int32_t) branches.size();
+            // Assign seq_ids: branch 0 runs on active_seq, branches 1..n_b-1 run on other seq slots
+            std::vector<llama_seq_id> b_seqs;
+            b_seqs.reserve((size_t) n_b);
+            b_seqs.push_back(active_seq);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_ctx && (int32_t) b_seqs.size() < n_b; ++s) {
+                if (s != active_seq) {
+                    llama_memory_seq_rm(mem, s, -1, -1);
+                    llama_memory_seq_cp(mem, active_seq, s, -1, -1);
+                    b_seqs.push_back(s);
+                }
+            }
+            if (!has_rs_rollback && n_b == 1) {
+                llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+                llama_memory_seq_cp(mem, active_seq, scratch_seq, -1, -1);
+            }
+
+            // Pass 2: Single-batch causal verification of all B branches in parallel
+            const auto tv0 = std::chrono::steady_clock::now();
+            b.n_tokens = n_b * width;
+            for (int32_t bi = 0; bi < n_b; ++bi) {
+                const llama_seq_id s = b_seqs[(size_t) bi];
+                const auto & prop = branches[(size_t) bi];
+                for (int32_t i = 0; i < width; ++i) {
+                    const int32_t idx = bi * width + i;
+                    b.token[idx]     = (i == 0) ? pending : prop[(size_t) (i - 1)];
+                    b.pos[idx]       = pos + i;
+                    b.n_seq_id[idx]  = 1;
+                    b.seq_id[idx][0] = s;
+                    b.logits[idx]    = 1;
+                }
             }
             rc = llama_decode(ctx, b);
             CHECK(rc == 0, "Pass 2 verify decode failed");
 
-            int32_t accepted = 0;
-            llama_token bonus = LLAMA_TOKEN_NULL;
-            for (int32_t i = 0; i < width - 1; ++i) {
-                const float * vlg = llama_get_logits_ith(ctx, i);
-                CHECK(vlg != nullptr, "Pass 2 verify logits null");
-                llama_token pred = argmax_logits(vlg, n_vocab);
-                if (pred == proposal[(size_t) i]) {
-                    accepted++;
-                } else {
-                    bonus = pred;
-                    break;
+            // Pick branch with longest exact AR-verified prefix
+            int32_t win_bi = 0;
+            int32_t best_acc = -1;
+            llama_token best_bonus = LLAMA_TOKEN_NULL;
+            for (int32_t bi = 0; bi < n_b; ++bi) {
+                const auto & prop = branches[(size_t) bi];
+                int32_t acc = 0;
+                llama_token bonus = LLAMA_TOKEN_NULL;
+                for (int32_t i = 0; i < width - 1; ++i) {
+                    const float * vlg = llama_get_logits_ith(ctx, bi * width + i);
+                    CHECK(vlg != nullptr, "Pass 2 verify logits null");
+                    llama_token pred = argmax_logits(vlg, n_vocab);
+                    if (pred == prop[(size_t) i]) {
+                        acc++;
+                    } else {
+                        bonus = pred;
+                        break;
+                    }
+                }
+                if (bonus == LLAMA_TOKEN_NULL) {
+                    const float * vlg = llama_get_logits_ith(ctx, bi * width + width - 1);
+                    CHECK(vlg != nullptr, "Pass 2 bonus logits null");
+                    bonus = argmax_logits(vlg, n_vocab);
+                }
+                if (acc > best_acc) {
+                    best_acc   = acc;
+                    best_bonus = bonus;
+                    win_bi     = bi;
                 }
             }
-            if (bonus == LLAMA_TOKEN_NULL) {
-                const float * vlg = llama_get_logits_ith(ctx, width - 1);
-                CHECK(vlg != nullptr, "Pass 2 bonus logits null");
-                bonus = argmax_logits(vlg, n_vocab);
-            }
+            verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
-            // Roll back rejected tail on seq 0: O(1) on pure KV; snapshot+commit on hybrid GDN/Mamba.
-            const llama_pos keep_end = pos + 1 + accepted;
-            if (accepted < width - 1) {
-                if (!llama_memory_seq_rm(mem, 0, keep_end, -1)) {
-                    llama_memory_seq_rm(mem, 0, -1, -1);
-                    llama_memory_seq_cp(mem, 1, 0, -1, -1);
-                    b.n_tokens = 1 + accepted;
-                    for (int32_t i = 0; i < 1 + accepted; ++i) {
-                        b.token[i]     = (i == 0) ? pending : proposal[(size_t) (i - 1)];
+            if (win_bi > 0) {
+                alt_branch_wins++;
+            }
+            const llama_seq_id win_seq = b_seqs[(size_t) win_bi];
+            const auto & win_prop = branches[(size_t) win_bi];
+
+            // Drop all losing branches (zero-copy trunk swap!) and O(1) rollback winning seq
+            const auto tr0 = std::chrono::steady_clock::now();
+            for (int32_t bi = 0; bi < n_b; ++bi) {
+                if (bi != win_bi) {
+                    llama_memory_seq_rm(mem, b_seqs[(size_t) bi], -1, -1);
+                }
+            }
+            active_seq = win_seq;
+
+            const llama_pos keep_end = pos + 1 + best_acc;
+            if (best_acc < width - 1) {
+                if (!llama_memory_seq_rm(mem, active_seq, keep_end, -1)) {
+                    pass3_fallbacks++;
+                    CHECK(!has_rs_rollback && n_b == 1, "unexpected Pass 3 fallback with n_rs_seq enabled");
+                    llama_memory_seq_rm(mem, active_seq, -1, -1);
+                    llama_memory_seq_cp(mem, scratch_seq, active_seq, -1, -1);
+                    b.n_tokens = 1 + best_acc;
+                    for (int32_t i = 0; i < 1 + best_acc; ++i) {
+                        b.token[i]     = (i == 0) ? pending : win_prop[(size_t) (i - 1)];
                         b.pos[i]       = pos + i;
                         b.n_seq_id[i]  = 1;
-                        b.seq_id[i][0] = 0;
+                        b.seq_id[i][0] = active_seq;
                         b.logits[i]    = 0;
                     }
                     rc = llama_decode(ctx, b);
                     CHECK(rc == 0, "Hybrid GDN commit decode failed");
                 }
             }
-            llama_memory_seq_rm(mem, 1, -1, -1);
+            if (!has_rs_rollback && n_b == 1) {
+                llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+            }
+            rollback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
 
-            for (int32_t i = 0; i < accepted && (int32_t) spec_out.size() < n_gen; ++i) {
-                spec_out.push_back(proposal[(size_t) i]);
+            for (int32_t i = 0; i < best_acc && (int32_t) spec_out.size() < n_gen; ++i) {
+                spec_out.push_back(win_prop[(size_t) i]);
             }
-            total_accepted += accepted;
+            total_accepted += best_acc;
             if ((int32_t) spec_out.size() < n_gen) {
-                spec_out.push_back(bonus);
+                spec_out.push_back(best_bonus);
             }
-            pending = bonus;
+            pending = best_bonus;
             pos = keep_end;
         }
         spec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -335,8 +399,8 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
     const double ar_tps   = ar_ms   > 0.0 ? (double) (n_gen - 1) / (ar_ms / 1000.0)   : 0.0;
     const double spec_tps = spec_ms > 0.0 ? (double) (n_gen - 1) / (spec_ms / 1000.0) : 0.0;
     const double speedup  = ar_tps  > 0.0 ? spec_tps / ar_tps : 0.0;
-    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT | rounds=%d mean_commit=%.2f tok/round (accepted=%d) | AR=%.2f t/s (%.0fms) vs SoloSpec=%.2f t/s (%.0fms) => %.2fx\n",
-            spec_out.size(), ar_out.size(), rounds, mean_commit, total_accepted, ar_tps, ar_ms, spec_tps, spec_ms, speedup);
+    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT | B=%d rounds=%d mean_commit=%.2f tok/round (acc=%d, alt_wins=%d, pass3=%d) | AR=%.2f t/s (%.0fms) vs SoloSpec=%.2f t/s (%.0fms: draft=%.0fms verify=%.0fms rb=%.0fms) => %.2fx\n",
+            spec_out.size(), ar_out.size(), n_branches > 1 ? n_branches : 1, rounds, mean_commit, total_accepted, alt_branch_wins, pass3_fallbacks, ar_tps, ar_ms, spec_tps, spec_ms, draft_ms, verify_ms, rollback_ms, speedup);
 
     if (lora) {
         llama_adapter_lora_free(lora);
@@ -366,7 +430,8 @@ int main(int argc, char ** argv) {
         std::string lora_path = (argc >= 4 && std::string(argv[3]) != "-") ? argv[3] : "";
         int32_t ngl = argc >= 5 ? std::atoi(argv[4]) : 0;
         int32_t width = argc >= 6 ? std::atoi(argv[5]) : 0;
-        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16, lora_path, ngl, width);
+        int32_t branches = argc >= 7 ? std::atoi(argv[6]) : 1;
+        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16, lora_path, ngl, width, branches);
     }
     return 0;
 }

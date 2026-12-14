@@ -240,7 +240,7 @@ bool solospec_draft_block(
         batch.pos[i]       = pos0 + i;
         batch.n_seq_id[i]  = 1;
         batch.seq_id[i][0] = scratch_seq;
-        batch.logits[i]    = 1;
+        batch.logits[i]    = (i > 0) ? 1 : 0;
     }
 
     const int rc = llama_decode(ctx, batch);
@@ -276,4 +276,120 @@ bool solospec_draft_block(
     }
 
     return rc == 0 && (int32_t) out_proposal.size() == width - 1;
+}
+
+bool solospec_draft_branches(
+        llama_context      * ctx,
+        llama_adapter_lora * lora,
+        float                lora_scale,
+        llama_seq_id         seq_id,
+        llama_seq_id         scratch_seq,
+        llama_pos            pos0,
+        llama_token          pending_root,
+        llama_token          mask_id,
+        int32_t              width,
+        int32_t              n_branches,
+        std::vector<std::vector<llama_token>> & out_branches) {
+    out_branches.clear();
+    if (!ctx || width < 2 || n_branches < 1 || seq_id == scratch_seq) {
+        return false;
+    }
+
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+    llama_memory_t      mem = llama_get_memory(ctx);
+    if (!mem || n_vocab <= 0) {
+        return false;
+    }
+
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+    llama_memory_seq_cp(mem, seq_id, scratch_seq, -1, -1);
+
+    if (lora != nullptr) {
+        llama_set_adapters_lora(ctx, &lora, 1, &lora_scale);
+    }
+    llama_set_causal_attn(ctx, false);
+
+    llama_batch batch = llama_batch_init(width, 0, 1);
+    batch.n_tokens = width;
+    for (int32_t i = 0; i < width; ++i) {
+        batch.token[i]     = (i == 0) ? pending_root : mask_id;
+        batch.pos[i]       = pos0 + i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = scratch_seq;
+        batch.logits[i]    = (i > 0) ? 1 : 0;
+    }
+
+    const int rc = llama_decode(ctx, batch);
+    const int32_t n_draft = width - 1;
+    std::vector<llama_token> top1((size_t) n_draft, 0);
+    std::vector<llama_token> top2((size_t) n_draft, 0);
+    std::vector<std::pair<float, int32_t>> uncertainty;
+    uncertainty.reserve((size_t) n_draft);
+
+    bool ok = (rc == 0);
+    if (ok) {
+        for (int32_t i = 1; i < width; ++i) {
+            const float * logits = llama_get_logits_ith(ctx, i);
+            if (!logits) {
+                ok = false;
+                break;
+            }
+            llama_token t1 = 0, t2 = 0;
+            float v1 = -std::numeric_limits<float>::infinity();
+            float v2 = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (v == mask_id) {
+                    continue;
+                }
+                const float x = logits[v];
+                if (x > v1) {
+                    v2 = v1; t2 = t1;
+                    v1 = x;  t1 = (llama_token) v;
+                } else if (x > v2) {
+                    v2 = x;  t2 = (llama_token) v;
+                }
+            }
+            const int32_t p = i - 1;
+            top1[(size_t) p] = t1;
+            top2[(size_t) p] = t2;
+            // Higher ratio exp(v2 - v1) => more likely top-1 is wrong; slight early-position bias
+            // because fixing an earlier mismatch unlocks all downstream tokens.
+            const float ratio = std::exp(v2 - v1) * (1.0f / (1.0f + 0.08f * (float) p));
+            uncertainty.emplace_back(ratio, p);
+        }
+    }
+
+    llama_batch_free(batch);
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+    llama_set_causal_attn(ctx, true);
+    if (lora != nullptr) {
+        llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
+    }
+
+    if (!ok) {
+        return false;
+    }
+
+    // Branch 0: greedy top-1 chain
+    out_branches.push_back(top1);
+
+    // Branches 1..n_branches-1: fork top-2 at highest-uncertainty positions
+    if (n_branches > 1 && !uncertainty.empty()) {
+        std::sort(uncertainty.begin(), uncertainty.end(), [](const auto & a, const auto & b) {
+            return a.first > b.first;
+        });
+        for (int32_t k = 0; k < (int32_t) uncertainty.size() && (int32_t) out_branches.size() < n_branches; ++k) {
+            const int32_t pos_idx = uncertainty[(size_t) k].second;
+            if (top2[(size_t) pos_idx] == top1[(size_t) pos_idx]) {
+                continue;
+            }
+            std::vector<llama_token> alt = top1;
+            alt[(size_t) pos_idx] = top2[(size_t) pos_idx];
+            out_branches.push_back(std::move(alt));
+        }
+    }
+
+    return !out_branches.empty();
 }
