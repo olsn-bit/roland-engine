@@ -1,0 +1,279 @@
+#include "speculative-solospec.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+solospec_tree solospec_litetree_build(
+        const float       * scores,
+        const llama_token * ids,
+        int32_t             rows,
+        int32_t             k,
+        llama_token         seed,
+        int32_t             budget) {
+    solospec_tree tree;
+    if (rows <= 0 || k <= 0 || budget <= 0 || !scores || !ids) {
+        return tree;
+    }
+
+    const int32_t nslot = k + 1;
+    const size_t  total = (size_t) rows * nslot * k;
+    std::vector<int32_t> srank(total);
+    std::vector<float>   sscore(total);
+    std::vector<int32_t> order(k);
+
+    for (int32_t r = 0; r < rows; ++r) {
+        for (int32_t s = 0; s < nslot; ++s) {
+            const size_t base = ((size_t) r * nslot + s) * k;
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                return scores[base + a] > scores[base + b];
+            });
+            for (int32_t c = 0; c < k; ++c) {
+                srank[base + c]  = order[c];
+                sscore[base + c] = scores[base + order[c]];
+            }
+        }
+    }
+
+    tree.tokens.reserve(budget);
+    tree.parents.reserve(budget);
+    tree.depths.reserve(budget);
+    tree.tokens.push_back(seed);
+    tree.parents.push_back(-1);
+    tree.depths.push_back(0);
+
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    std::vector<double>  sc(budget, neg_inf);
+    std::vector<double>  cum(budget, 0.0);
+    std::vector<int32_t> row(budget, 0);
+    std::vector<int32_t> slot(budget, 0);
+    std::vector<int32_t> ptr(budget, 0);
+    std::vector<int32_t> rk(budget, 0);
+
+    const size_t root_base = (size_t) (nslot - 1) * k;
+    sc[0]   = (double) sscore[root_base];
+    slot[0] = nslot - 1;
+    rk[0]   = srank[root_base];
+
+    for (int32_t node = 1; node < budget; ++node) {
+        double  mx   = neg_inf;
+        int32_t w    = -1;
+        int64_t best = std::numeric_limits<int64_t>::max();
+        for (int32_t e = 0; e < node; ++e) {
+            if (sc[e] > mx) {
+                mx   = sc[e];
+                w    = e;
+                best = (int64_t) e * k + rk[e];
+            } else if (sc[e] == mx && mx > neg_inf) {
+                const int64_t off = (int64_t) e * k + rk[e];
+                if (off < best) {
+                    w    = e;
+                    best = off;
+                }
+            }
+        }
+        if (w < 0 || mx == neg_inf) {
+            break;
+        }
+
+        const int32_t rank  = rk[w];
+        const int32_t r_w   = row[w];
+        const int32_t s_w   = slot[w];
+        const int32_t p_w   = ptr[w];
+        const double  c_w   = cum[w];
+        const int32_t depth = r_w + 1;
+
+        tree.tokens.push_back(ids[(size_t) r_w * k + rank]);
+        tree.parents.push_back(w);
+        tree.depths.push_back(depth);
+
+        const int32_t nxt = p_w + 1;
+        if (nxt < k) {
+            const size_t base = ((size_t) r_w * nslot + s_w) * k;
+            sc[w]  = c_w + (double) sscore[base + nxt];
+            rk[w]  = srank[base + nxt];
+            ptr[w] = nxt;
+        } else {
+            sc[w] = neg_inf;
+        }
+
+        if (depth < rows) {
+            const size_t cbase = ((size_t) depth * nslot + rank) * k;
+            sc[node]   = mx + (double) sscore[cbase];
+            cum[node]  = mx;
+            row[node]  = depth;
+            slot[node] = rank;
+            ptr[node]  = 0;
+            rk[node]   = srank[cbase];
+        }
+    }
+
+    return tree;
+}
+
+std::vector<uint8_t> solospec_build_tree_causal_mask(const std::vector<int32_t> & parents) {
+    const size_t n = parents.size();
+    std::vector<uint8_t> mask(n * n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        int32_t cur = (int32_t) i;
+        while (cur >= 0 && (size_t) cur < n) {
+            mask[i * n + (size_t) cur] = 1;
+            cur = parents[(size_t) cur];
+        }
+    }
+    return mask;
+}
+
+solospec_walk_result solospec_walk_accepted_tree(
+        const std::vector<llama_token> & tokens,
+        const std::vector<int32_t>     & parents,
+        const std::vector<llama_token> & target_next) {
+    solospec_walk_result res;
+    if (tokens.empty() || tokens.size() != parents.size() || tokens.size() != target_next.size()) {
+        return res;
+    }
+
+    res.accepted_nodes.push_back(0);
+    int32_t cur = 0;
+    while (true) {
+        const llama_token want = target_next[(size_t) cur];
+        int32_t next_node = -1;
+        for (size_t node = 1; node < tokens.size(); ++node) {
+            if (parents[node] == cur && tokens[node] == want) {
+                next_node = (int32_t) node;
+                break;
+            }
+        }
+        if (next_node < 0) {
+            res.bonus = want;
+            break;
+        }
+        res.accepted_nodes.push_back(next_node);
+        cur = next_node;
+    }
+    return res;
+}
+
+std::vector<std::pair<llama_token, float>> solospec_soft_carry(
+        const float * logits,
+        int32_t       n_vocab,
+        llama_token   mask_id,
+        int32_t       topk) {
+    std::vector<std::pair<llama_token, float>> out;
+    if (!logits || n_vocab <= 0 || topk <= 0) {
+        return out;
+    }
+
+    const int32_t k = std::min(topk, n_vocab);
+    std::vector<int32_t> idx;
+    idx.reserve(n_vocab);
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        if (i != mask_id) {
+            idx.push_back(i);
+        }
+    }
+    if (idx.empty()) {
+        return out;
+    }
+
+    const int32_t take = std::min(k, (int32_t) idx.size());
+    std::partial_sort(idx.begin(), idx.begin() + take, idx.end(), [&](int32_t a, int32_t b) {
+        return logits[a] > logits[b];
+    });
+
+    const float mx = logits[idx[0]];
+    double sum = 0.0;
+    out.reserve(take);
+    for (int32_t i = 0; i < take; ++i) {
+        const double e = std::exp((double) (logits[idx[i]] - mx));
+        out.emplace_back((llama_token) idx[i], (float) e);
+        sum += e;
+    }
+    if (sum > 0.0) {
+        for (auto & kv : out) {
+            kv.second = (float) ((double) kv.second / sum);
+        }
+    }
+    return out;
+}
+
+bool solospec_draft_block(
+        llama_context      * ctx,
+        llama_adapter_lora * lora,
+        float                lora_scale,
+        llama_seq_id         seq_id,
+        llama_seq_id         scratch_seq,
+        llama_pos            pos0,
+        llama_token          pending_root,
+        llama_token          mask_id,
+        int32_t              width,
+        std::vector<llama_token> & out_proposal) {
+    out_proposal.clear();
+    if (!ctx || width < 2 || seq_id == scratch_seq) {
+        return false;
+    }
+
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+    llama_memory_t      mem = llama_get_memory(ctx);
+    if (!mem || n_vocab <= 0) {
+        return false;
+    }
+
+    // 1. Snapshot verified prefix state onto scratch_seq (isolates KV + recurrent state)
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+    llama_memory_seq_cp(mem, seq_id, scratch_seq, -1, -1);
+
+    // 2. Pass 1: enable draft LoRA (if provided) + bidirectional attention over draft block
+    if (lora != nullptr) {
+        llama_set_adapters_lora(ctx, &lora, 1, &lora_scale);
+    }
+    llama_set_causal_attn(ctx, false);
+
+    llama_batch batch = llama_batch_init(width, 0, 1);
+    batch.n_tokens = width;
+    for (int32_t i = 0; i < width; ++i) {
+        batch.token[i]     = (i == 0) ? pending_root : mask_id;
+        batch.pos[i]       = pos0 + i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = scratch_seq;
+        batch.logits[i]    = 1;
+    }
+
+    const int rc = llama_decode(ctx, batch);
+    if (rc == 0) {
+        out_proposal.reserve((size_t) (width - 1));
+        for (int32_t i = 1; i < width; ++i) {
+            const float * logits = llama_get_logits_ith(ctx, i);
+            if (!logits) {
+                out_proposal.clear();
+                break;
+            }
+            llama_token best_tok = 0;
+            float       best_val = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                if (v == mask_id) {
+                    continue;
+                }
+                if (logits[v] > best_val) {
+                    best_val = logits[v];
+                    best_tok = (llama_token) v;
+                }
+            }
+            out_proposal.push_back(best_tok);
+        }
+    }
+
+    // 3. Always restore verified causal state & drop scratch_seq before returning
+    llama_batch_free(batch);
+    llama_memory_seq_rm(mem, scratch_seq, -1, -1);
+    llama_set_causal_attn(ctx, true);
+    if (lora != nullptr) {
+        llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
+    }
+
+    return rc == 0 && (int32_t) out_proposal.size() == width - 1;
+}
