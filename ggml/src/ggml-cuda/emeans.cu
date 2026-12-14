@@ -1132,13 +1132,18 @@ bool ggml_cuda_emeans_register_native(
                                 }
                                 prof_by_layer[l] = std::move(ids);
                             }
-                            fprintf(stderr, "[emeans] using built-in Qwen4 expert profile (%d layers; override via EMEANS_EXPERT_PROFILE)\n",
-                                    EMEANS_DEFAULT_QWEN4_PROFILE_LAYERS);
                         }
                     });
 
                     auto it_p = prof_by_layer.find(em->blk_id);
                     const bool builtin_match = !prof_from_builtin || (n_orig_experts == EMEANS_DEFAULT_QWEN4_PROFILE_EXPERTS);
+                    if (prof_from_builtin && builtin_match) {
+                        static std::once_flag builtin_log_once;
+                        std::call_once(builtin_log_once, []() {
+                            fprintf(stderr, "[emeans] using built-in Qwen4 expert profile (%d layers; override via EMEANS_EXPERT_PROFILE)\n",
+                                    EMEANS_DEFAULT_QWEN4_PROFILE_LAYERS);
+                        });
+                    }
                     const std::vector<int> * prof_ptr = (builtin_match && it_p != prof_by_layer.end() && !it_p->second.empty()) ? &it_p->second : nullptr;
                     auto init_exps = em_build_init_exps(prof_ptr, reinterpret_cast<const int32_t *>(remap_ptr),
                                                         (int)n_orig_experts, (int)ne2, c_slots);
