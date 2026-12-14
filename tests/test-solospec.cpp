@@ -2,6 +2,7 @@
 #include "speculative-solospec.h"
 #include "llama.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -128,11 +129,11 @@ static llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return best;
 }
 
-static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen, const std::string & lora_path = "") {
+static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_t n_gen, const std::string & lora_path = "", int32_t ngl = 0, int32_t spec_width = 0) {
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; // deterministic CPU parity check (no GPU interference)
+    mparams.n_gpu_layers = ngl;
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
     CHECK(model != nullptr, "failed to load GGUF model");
 
@@ -177,6 +178,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
 
     // 1. Standard Autoregressive (AR) reference
     std::vector<llama_token> ar_out;
+    double ar_ms = 0.0;
     {
         llama_context * ctx = make_ctx();
         llama_batch b = llama_batch_init(128, 0, 1);
@@ -195,6 +197,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         llama_token cur = argmax_logits(lg, n_vocab);
         ar_out.push_back(cur);
 
+        const auto t0 = std::chrono::steady_clock::now();
         for (int32_t step = 1; step < n_gen; ++step) {
             b.n_tokens     = 1;
             b.token[0]     = cur;
@@ -209,6 +212,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
             cur = argmax_logits(lg, n_vocab);
             ar_out.push_back(cur);
         }
+        ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         llama_batch_free(b);
         llama_free(ctx);
     }
@@ -217,6 +221,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
     std::vector<llama_token> spec_out;
     int32_t rounds = 0;
     int32_t total_accepted = 0;
+    double spec_ms = 0.0;
     {
         llama_context * ctx = make_ctx();
         llama_memory_t mem = llama_get_memory(ctx);
@@ -237,7 +242,8 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         spec_out.push_back(pending);
 
         llama_pos pos = n_prompt;
-        const int32_t width = lora ? 16 : 6;
+        const int32_t width = spec_width > 1 ? spec_width : (lora ? 16 : 6);
+        const auto t0 = std::chrono::steady_clock::now();
         while ((int32_t) spec_out.size() < n_gen) {
             rounds++;
             std::vector<llama_token> proposal;
@@ -312,6 +318,7 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
             pending = bonus;
             pos = keep_end;
         }
+        spec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         llama_batch_free(b);
         llama_free(ctx);
     }
@@ -325,8 +332,11 @@ static void test_live_gguf_ar_equivalence(const std::string & model_path, int32_
         }
     }
     const double mean_commit = rounds > 0 ? (double) (total_accepted + rounds) / rounds : 0.0;
-    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT across %d two-pass rounds (mean_commit=%.2f tok/round, accepted=%d)\n",
-            spec_out.size(), ar_out.size(), rounds, mean_commit, total_accepted);
+    const double ar_tps   = ar_ms   > 0.0 ? (double) (n_gen - 1) / (ar_ms / 1000.0)   : 0.0;
+    const double spec_tps = spec_ms > 0.0 ? (double) (n_gen - 1) / (spec_ms / 1000.0) : 0.0;
+    const double speedup  = ar_tps  > 0.0 ? spec_tps / ar_tps : 0.0;
+    std::printf("[PASS] test_live_gguf_ar_equivalence: %zu/%zu tokens 100%% BIT-EXACT | rounds=%d mean_commit=%.2f tok/round (accepted=%d) | AR=%.2f t/s (%.0fms) vs SoloSpec=%.2f t/s (%.0fms) => %.2fx\n",
+            spec_out.size(), ar_out.size(), rounds, mean_commit, total_accepted, ar_tps, ar_ms, spec_tps, spec_ms, speedup);
 
     if (lora) {
         llama_adapter_lora_free(lora);
@@ -353,8 +363,10 @@ int main(int argc, char ** argv) {
     test_litetree_parity();
     test_soft_carry_parity();
     if (argc >= 2) {
-        std::string lora_path = argc >= 4 ? argv[3] : "";
-        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16, lora_path);
+        std::string lora_path = (argc >= 4 && std::string(argv[3]) != "-") ? argv[3] : "";
+        int32_t ngl = argc >= 5 ? std::atoi(argv[4]) : 0;
+        int32_t width = argc >= 6 ? std::atoi(argv[5]) : 0;
+        test_live_gguf_ar_equivalence(argv[1], argc >= 3 ? std::atoi(argv[2]) : 16, lora_path, ngl, width);
     }
     return 0;
 }
